@@ -1,95 +1,166 @@
-# Sony A7R III (ILCE-7RM3, FW 3.10) Bonobo 5-Axis IBIS Gyroscope Reverse Engineering & Gyroflow `.GCSV` Toolkit
+<div align="center">
 
-> **Pure-RAM, Zero-Flash-Write** hardware gyroscope reverse engineering, calibration toolchain, and standalone automatic **Gyroflow v1.3 `.GCSV`** sidecar logger for the **Sony A7R III (`ILCE-7RM3`, official FW 3.10 / build `37113_08.2019110603`)**.
+# Sony A7R III Bonobo Gyroscope RE & Gyroflow Toolkit
+
+**Pure-RAM, zero-Flash-write hardware gyroscope reverse engineering, calibration toolchain, and automatic `.GCSV` sidecar logger for Sony A7R III (`ILCE-7RM3`, FW 3.10).**
+
+[![Device](https://img.shields.io/badge/Camera-Sony%20ILCE--7RM3%20(FW%203.10)-black?style=flat-square)](docs/BONOBO_GYRO_RE.md)
+[![Runtime](https://img.shields.io/badge/Mode-Pure--RAM%20%7C%20Zero%20Flash%20Write-2ea44f?style=flat-square)](#architecture--data-flow)
+[![Output](https://img.shields.io/badge/Telemetry-Gyroflow%20.GCSV%20v1.3-0969da?style=flat-square)](#gyroflow-workflow)
+[![Upstream PR](https://img.shields.io/badge/Tab7%20Menu-PR%20%2331-8957e5?style=flat-square)](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/31)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
+
+**English** | [简体中文](README.zh-CN.md)
+
+</div>
+
+---
 
 > [!CAUTION]
-> Interacting with a camera via USB Service Mode or `/dev/mem` carries inherent risk of camera malfunction, data loss, or voiding warranty. All tools in this repository are strictly **read-only on `/dev/mem`** (`O_RDONLY` + `PROT_READ`), **pure-RAM (`/tmp_bt`)**, and guarded to **never write to internal Flash/NAND (`/dev/nflash*`)**. Use strictly on ILCE-7RM3 FW 3.10 at your own risk.
+> **Safety & Disclaimer**
+> Interacting with a camera over USB Service Mode or `/dev/mem` carries inherent risk of malfunction, data loss, or voiding your warranty. Every tool in this repository is designed to be **strictly read-only on `/dev/mem`** (`O_RDONLY` + `PROT_READ`), **pure-RAM (`/tmp_bt`)**, and guarded to **never write to internal Flash/NAND (`/dev/nflash*`)**. Verified exclusively on official **Sony ILCE-7RM3 FW 3.10** (`37113_08.2019110603`). Use at your own risk.
 
----
+## Overview
 
-## Highlights / 核心成果
+Unlike newer Sony Alpha bodies (A7S III, A7 IV, FX3, ZV-E1), the **Sony A7R III (`ILCE-7RM3`)** does not embed gyroscope metadata into `.MP4` files, making post-production stabilization in [Gyroflow](https://gyroflow.xyz/) impossible out of the box.
 
-- **First verified hardware 3-axis gyroscope path on A7R3**: Located the live **60.00 Hz 16-slot hardware ring buffer (`PA 0x0460C780`)** fed by the Bonobo 5-axis IBIS DSP1 (`BNB3 +0x2A/+0x2C/+0x5C`) plus live 3-axis accelerometer (`BNB1 +0x5A/+0x5C/+0x5E`).
-- **Optical-flow & Gyroflow v1.7.1 3×3 calibrated**:
-  - Verified exact Gyroflow orientation: **`orientation,yxz`** (identity alignment against Gyroflow Vulkan optical-flow reference: Pitch `r=+0.905`, Yaw `r=+0.962`, Roll `r=+0.933`).
-  - Discovered A7R3's **3.05× Roll sensor gain difference** (`Pitch/Yaw = 0.001200 rad/s/cnt`, `Roll = 0.000394 rad/s/cnt`) and normalized all 3 axes into a single standard Gyroflow `gscale = 0.000100 rad/s/cnt`.
-  - Discovered hidden **5.12× high-gain fine Pitch/Yaw gyro channels** (`BNB3 +0x0C/+0x0E`, `r=0.9804` with `BNB3 +0x2A/+0x2C`).
-- **Standalone Pure-RAM Auto `.GCSV` Logger (`a7r3_gyro_rec.c`, v1.1)**:
-  - **Zero code / GOT / vtable hooks** (coexists cleanly with [a7r3-ram-extension-menu](https://github.com/Kevin2651486613/a7r3-ram-extension-menu)).
-  - **0.50 s pre-roll + 0.50 s post-roll** + dynamic Q8 stillness zero-bias tracking + exact 60.000000 Hz Bresenham timestamps (zero floating-point / zero `libgcc` helpers).
-  - Automatically detects every video recording start/stop and writes matching **`\GYRO\Cxxxx.GCSV`** on the exFAT/FAT32 SD card without touching `PRIVATE\M4ROOT\CLIP`.
-  - Real-camera verified across consecutive 4K recordings (`C0009`–`C0011.MP4`), auto-syncing in Gyroflow v1.7.1 in **4.98 s** with **5.3 ms** drift across the clip.
+Through static reverse engineering of the CXD90045 RTOS (`av-cam.bin`) and live read-only `/dev/mem` telemetry verification, this project uncovered the camera's live **60.00 Hz 3-axis physical gyroscope** inside the **Bonobo 5-axis IBIS DSP1** subsystem, calibrated its axes and scale factors against Gyroflow v1.7.1 Vulkan optical flow, and built a standalone pure-RAM daemon that automatically writes matching `\GYRO\Cxxxx.GCSV` files to the SD card during video recording.
 
----
+If you prefer an in-camera menu toggle inside the native **Tab 7 Extension Menu**, see the upstream integration in [a7r3-ram-extension-menu#31](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/31).
 
-## Verified A7R3 FW 3.10 Sensor Map
+## Key Features
 
-| Channel / Sensor | `av-cam.bin` VA | `/dev/mem` PA | Format & Verified Calibration |
+- **Verified Physical 3-Axis Gyroscope & Accelerometer**: Reads the Bonobo 5-axis IBIS **60.00 Hz 16-slot hardware ring buffer (`PA 0x0460C780`)** fed by `BNB3 +0x2A/+0x2C/+0x5C` alongside the 3-axis accelerometer (`BNB1 +0x5A/+0x5C/+0x5E`).
+- **3-Axis Optical-Flow Calibration**: Verified exact Gyroflow orientation (`orientation,yxz`) and discovered the A7R3's **3.05× Roll sensor gain difference** (`Pitch/Yaw = 0.001200 rad/s/cnt`, `Roll = 0.000394 rad/s/cnt`), normalized on-camera into a uniform Gyroflow `.GCSV` v1.3 scale (`gscale = 0.000100 rad/s/cnt`).
+- **High-Gain Fine Channel Discovery**: Documented the hidden **5.12× high-gain fine Pitch/Yaw channels** (`BNB3 +0x0C/+0x0E`, `r = 0.9804` against coarse channels).
+- **Zero-Hook Pure-RAM Auto-Logger (`a7r3_gyro_rec.c`)**:
+  - Uses **zero `.text` / `.got` / vtable hooks** and coexists cleanly with `a7r3-ram-extension-menu`.
+  - Features **0.50 s pre-roll + 0.50 s post-roll**, dynamic Q8 stillness zero-bias tracking, and exact 60.000000 Hz Bresenham timestamps (freestanding integer-only math, zero `libgcc` helpers).
+  - Automatically detects video recording start/stop and writes paired **`\GYRO\Cxxxx.GCSV`** files onto the SD card without modifying `PRIVATE\M4ROOT\CLIP`.
+
+## Architecture & Data Flow
+
+```mermaid
+flowchart LR
+    DSP["Bonobo 5-Axis IBIS DSP1"] -->|"60.00 Hz Sync"| RING["16-Slot Ring Buffer<br/>PA 0x0460C780"]
+    DSP -->|"Accel Registers"| ACC["BNB1 +0x5A/5C/5E<br/>PA 0x040C364A"]
+    RING -->|"Read-Only /dev/mem"| SAMPLER["Pure-RAM Logger<br/>a7r3_gyro_rec.so"]
+    ACC -->|"Read-Only /dev/mem"| SAMPLER
+    SAMPLER -->|"Q8 Bias + 3.05x Roll Norm<br/>0.5s Pre/Post-Roll"| GCSV["SD Card<br/>/GYRO/Cxxxx.GCSV"]
+    GCSV -->|"Pair with Cxxxx.MP4"| GF["Gyroflow v1.7+"]
+```
+
+## Verified Hardware Sensor Map (FW 3.10)
+
+RTOS virtual addresses map to Linux `/dev/mem` physical addresses via `PA = VA - 0x60000000`.
+
+| Channel / Subsystem | `av-cam.bin` VA | `/dev/mem` PA | Format & Verified Calibration |
 | :--- | :--- | :--- | :--- |
-| **Bonobo 16-slot 60 Hz Gyro Ring** | `0x6460C780` | `0x0460C780` | `u16 LE widx (0..15)`; `+8 + slot*20`: `s16 LE gx, gy, gz`, `u16 LE exe` (`0`=USB, `32`=LiveView/Rec) |
+| **Bonobo 16-Slot 60 Hz Gyro Ring** | `0x6460C780` | `0x0460C780` | `u16 LE widx (0..15)`; `+8 + slot*20`: `s16 LE gx, gy, gz`, `u16 LE exe` (`0` = USB, `32` = LiveView/Rec) |
 | **Pitch Gyro (Coarse)** | `0x640C371A` | `0x040C371A` (`BNB3+0x2A`) | `BE s16`, `0.001200 rad/s/cnt` (`0.06875 °/s/cnt`, `±130 °/s`) |
 | **Yaw Gyro (Coarse)** | `0x640C371C` | `0x040C371C` (`BNB3+0x2C`) | `BE s16`, `0.001200 rad/s/cnt` (`0.06875 °/s/cnt`, `±130 °/s`) |
 | **Roll Gyro (Dedicated)** | `0x640C374C` | `0x040C374C` (`BNB3+0x5C`) | `BE s16`, `0.000394 rad/s/cnt` (`0.02257 °/s/cnt`, `±50 °/s`, 3.05× gain) |
-| **Pitch/Yaw Fine Gyro (5.12×)** | `0x640C36FC/FE` | `0x040C36FC/FE` (`BNB3+0x0C/0E`) | `BE s16`, `r=0.9804` linear with coarse Pitch/Yaw |
+| **Pitch / Yaw Fine Gyro (5.12×)** | `0x640C36FC/FE` | `0x040C36FC/FE` (`BNB3+0x0C/0E`) | `BE s16`, `r = 0.9804` linear correlation with coarse Pitch/Yaw |
 | **3-Axis Accelerometer** | `0x640C364A..4F` | `0x040C364A` (`BNB1+0x5A/5C/5E`) | `BE s16`, `1g ≈ 16384` (`ascale = 0.00006104`) |
-| **IBIS Hall Position** | `0x640C3708/0A` | `0x040C3708` (`BNB3+0x18/1A`) | `BE u16` centered at `0x8000` (`agus_pos(P/Y)`) |
-| **`ACTSENS_R_I` (6-axis SPI IMU)** | `0x6439A404` | `0x0439A404` | **Disabled on A7R3** (`+0xC6 GUARD == 0`) |
+| **IBIS Hall Position** | `0x640C3708/0A` | `0x040C3708` (`BNB3+0x18/1A`) | `BE u16`, centered at `0x8000` (`agus_pos(P/Y)`) |
+| **`ACTSENS_R_I` (6-Axis SPI IMU)** | `0x6439A404` | `0x0439A404` | **Disabled on A7R3** (`+0xC6 GUARD == 0`) |
 
-Full technical notes & disassembly trace: [docs/BONOBO_GYRO_RE.md](docs/BONOBO_GYRO_RE.md).
+## Calibration & Real-Camera Verification
 
----
+### 1. Gyroflow v1.7.1 Vulkan Optical-Flow 3×3 Cross-Check
+
+Validated against Gyroflow's optical-flow reference (`--ignore-file-motion`) on a 27.53 s 4K `29.97p` clip with `orientation,yxz`:
+
+| Axis | Correlation (`r`) | Scale Ratio (`gcsv / optical-flow`) | Calibrated Sensitivity |
+| :--- | :---: | :---: | :--- |
+| **Pitch (`gx`)** | `+0.9046` | `+1.023` | `0.001200 rad/s/cnt` (`0.06875 °/s/cnt`) |
+| **Yaw (`gy`)** | `+0.9617` | `+0.991` | `0.001200 rad/s/cnt` (`0.06875 °/s/cnt`) |
+| **Roll (`gz`)** | `+0.9330` | `+1.000` | `0.000394 rad/s/cnt` (`0.02257 °/s/cnt`) |
+
+### 2. End-to-End 4K Multi-Clip Auto-Recording Test
+
+Verified on a stock **ILCE-7RM3 FW 3.10** (in-camera IBIS OFF) across 3 consecutive 4K XAVC S recordings:
+
+| Clip | Auto-Generated Sidecar | Samples (60 Hz) | Gyroflow v1.7.1 Auto-Sync |
+| :--- | :--- | :---: | :--- |
+| `C0009.MP4` | `\GYRO\C0009.GCSV` | `979` | Converged in **4.98 s** (`-110.19 ms` @ 5.86 s, `-104.86 ms` @ 11.19 s; **5.3 ms** drift) |
+| `C0010.MP4` | `\GYRO\C0010.GCSV` | `1,427` | Paired automatically |
+| `C0011.MP4` | `\GYRO\C0011.GCSV` | `1,083` | Paired automatically |
 
 ## Repository Structure
 
 ```text
 a7r3-gyroflow-research/
+├── README.md                          # English documentation
+├── README.zh-CN.md                    # Simplified Chinese documentation
+├── CREDITS.md                         # Acknowledgments & third-party licenses
+├── LICENSE                            # GNU GPL v3.0
 ├── docs/
-│   └── BONOBO_GYRO_RE.md              # Full reverse engineering & calibration report
+│   ├── BONOBO_GYRO_RE.md              # Full reverse engineering report (English)
+│   └── BONOBO_GYRO_RE.zh-CN.md        # Full reverse engineering report (Chinese)
 ├── src/
 │   ├── gyro_probe/
-│   │   ├── gyro_hz_bench.c            # 1 kHz read-only /dev/mem rate benchmark
+│   │   ├── gyro_hz_bench.c            # 1 kHz read-only /dev/mem cadence benchmark
 │   │   └── gyro_mem_probe.c           # Auto-triggered 60 Hz 3-axis calibration capture probe
 │   └── gyro_rec/
-│       └── a7r3_gyro_rec.c            # Standalone pure-RAM auto .GCSV sidecar logger v1.1
+│       └── a7r3_gyro_rec.c            # Standalone pure-RAM auto .GCSV logger (v1.1)
 └── tools/
     ├── analyze_ibis_gyro.py           # Static av-cam.bin xref finder (Capstone)
     ├── probe_gyro_live.py             # Build / arm / fetch live /dev/mem probe
     ├── deploy_gyro_rec.py             # Build / pure-RAM inject / status / stop standalone logger
     ├── read_sd_exfat_ro.py            # Strictly read-only exFAT reader over USB Service Terminal
-    └── verify_gyro_optical_flow.py    # Pure ffmpeg + numpy 2D FFT optical-flow calibration verifier
+    └── verify_gyro_optical_flow.py    # Pure ffmpeg + numpy 2D FFT optical-flow verifier
 ```
 
----
+## Getting Started
 
-## Quickstart (Standalone Pure-RAM Logger)
+### Prerequisites
 
-Prerequisites:
-- Clone [a7r3-ram-extension-menu](https://github.com/Kevin2651486613/a7r3-ram-extension-menu) and set `A7R3_EXT_MENU_DIR=/path/to/a7r3-ram-extension-menu`.
-- Extract your own A7R3 FW 3.10 `/lib` (`libc-2.11.2.so`, `libdl-2.11.2.so`, `libpthread-2.11.2.so`) and set `A7R3_FW_LIB_DIR=/path/to/fw_libs`.
-- ARMv7-A `clang` + `ld.lld` (Linux or Windows WSL2).
+1. Clone [a7r3-ram-extension-menu](https://github.com/Kevin2651486613/a7r3-ram-extension-menu) (provides the freestanding `a7r3_sys` headers and pure-RAM `deploy_ram.py` loader).
+2. Extract your own **ILCE-7RM3 FW 3.10** `/lib` libraries (`libc-2.11.2.so`, `libdl-2.11.2.so`, `libpthread-2.11.2.so`).
+3. Install an ARMv7-A toolchain (`clang` + `ld.lld` on Linux or Windows WSL2) and Python 3.9+.
+
+Set the two environment variables pointing to your local directories:
 
 ```bash
-# 1. Build standalone ARMv7-A pure-RAM logger (.so)
+export A7R3_EXT_MENU_DIR=/path/to/a7r3-ram-extension-menu
+export A7R3_FW_LIB_DIR=/path/to/a7r3_fw310_libs
+```
+
+### Build & Pure-RAM Inject
+
+```bash
+# 1. Cross-compile the standalone ARMv7-A pure-RAM logger (.so)
 python tools/deploy_gyro_rec.py --build
 
-# 2. Inject into running im.elf over USB Service Mode (zero Flash writes)
+# 2. Connect A7R3 in USB Service Mode and inject into running im.elf (RAM only)
 python tools/deploy_gyro_rec.py --inject
 
-# 3. Unplug USB, turn OFF in-camera SteadyShot (IBIS) for best Gyroflow results,
-#    and record video normally. Each clip auto-saves \GYRO\Cxxxx.GCSV on your SD card!
+# 3. Unplug USB, turn OFF in-camera SteadyShot (IBIS), and shoot video normally.
+#    Each finished clip automatically saves /GYRO/Cxxxx.GCSV on the SD card.
 
-# 4. Check runtime log or cleanly unload
+# 4. Inspect runtime status or cleanly stop the logger
 python tools/deploy_gyro_rec.py --status
 python tools/deploy_gyro_rec.py --stop
 ```
 
-### Gyroflow Import Tips
-- Pair `PRIVATE/M4ROOT/CLIP/Cxxxx.MP4` with `GYRO/Cxxxx.GCSV`.
-- Set A7R3 4K full-frame rolling shutter (`frame_readout_time`) to **`24.5 ms`** (Super35 ~`15 ms`).
-- Turn **OFF** in-camera IBIS (SteadyShot) when shooting for Gyroflow to eliminate optical-vs-sensor counter-motion.
+## Gyroflow Workflow
 
----
+1. Copy `PRIVATE/M4ROOT/CLIP/Cxxxx.MP4` and `GYRO/Cxxxx.GCSV` from your SD card.
+2. Open `Cxxxx.MP4` in **Gyroflow v1.7+**, then load `Cxxxx.GCSV` under **Motion Data**.
+3. Set **Rolling Shutter Correction (`frame_readout_time`)** for A7R3:
+   - **4K Full-Frame**: `24.5 ms`
+   - **4K Super 35 (APS-C)**: `~15.0 ms`
+4. Click **Auto Sync** — Gyroflow locks onto the 60 Hz Bonobo stream within seconds.
+5. **Recommended Shooting Tip**: Turn **OFF** in-camera IBIS (**SteadyShot**) when shooting for Gyroflow so sensor-shift compensation does not fight the physical gyro motion.
 
-## License
+## Documentation
 
-GPL-3.0 — see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
+- [Bonobo 5-Axis IBIS Gyroscope Reverse Engineering Report (English)](docs/BONOBO_GYRO_RE.md)
+- [Bonobo 五轴防抖陀螺仪逆向与标定报告（简体中文）](docs/BONOBO_GYRO_RE.zh-CN.md)
+
+## Acknowledgments & License
+
+Built on top of the open-source work of the Sony camera reverse-engineering and Gyroflow communities — see [CREDITS.md](CREDITS.md) for full attributions.
+
+Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.

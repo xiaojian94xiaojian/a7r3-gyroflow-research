@@ -1,5 +1,7 @@
 # Sony A7R III (ILCE-7RM3, FW 3.10) Bonobo 5-Axis IBIS Gyroscope Reverse Engineering Report
 
+**English** | [简体中文](BONOBO_GYRO_RE.zh-CN.md) | [Back to README](../README.md)
+
 > **Scope**: Clean-room interoperability research on stock official **Sony ILCE-7RM3 FW 3.10** (`37113_08.2019110603`, CXD90045 RTOS `av-cam.bin` + ARM Linux `3.0.27_nl-rt106+`). No proprietary binaries are included.
 
 ---
@@ -11,7 +13,7 @@
 | Linux `accel.ko` | NXP `MMA8452Q` 3-axis accel (`I2C`, `WHO_AM_I=0x2A`) | Active | Used for digital level (`libdig_level.so`); no angular rate. |
 | RTOS `ACTSENS_R_I` | SPI SIO ch4 (`0xF2405800`, 2.25 MHz, ST LSM6DS-like) | **Disabled** (`PA 0x0439A404 + 0xC6 GUARD == 0`) | Verified all-zero in live `/dev/mem` reads on A7R3. |
 | RTOS FC `Gyro Data >>` | `sMod GMV` global motion vector (`VA 0x63AF86E2`) | Optical flow only | Not physical gyroscope data. |
-| **RTOS Bonobo 5-Axis IBIS** | **Dedicated 2-axis Pitch/Yaw + 1-axis Roll gyro ADC + 3-axis accel + Hall sensors** | **ACTIVE 24/7 @ 60.00 Hz** | **Primary Gyroflow telemetry source!** |
+| **RTOS Bonobo 5-Axis IBIS** | **Dedicated 2-axis Pitch/Yaw + 1-axis Roll gyro ADC + 3-axis accel + Hall sensors** | **ACTIVE 24/7 @ 60.00 Hz** | **Primary Gyroflow telemetry source.** |
 
 ---
 
@@ -24,10 +26,11 @@ PA = VA - 0x60000000
 ```
 
 ### Key RTOS Functions
+
 - `0x6386706C / 0x63867080 / 0x63867094 / 0x638670A8 / 0x638670BC`: Return pointers to the 5 contiguous `0x80`-byte Bonobo DSP1 ↔ Host sync slots `BNB0..BNB4` (`PA 0x040C3570..0x040C37EF`).
 - `0x63D03960(int16_t *p0, int16_t *p1)`: Reads big-endian 16-bit Pitch (`BNB3 + 0x2A`) and Yaw (`BNB3 + 0x2C`) gyroscope ADC samples (`agus_DDSNB_AD(P/Y)`).
 - `0x63D0398A(int16_t *p2)`: Reads big-endian 16-bit Roll (`BNB3 + 0x5C`) gyroscope ADC sample.
-- `0x63867F48`: Periodic Bonobo sync handler (`called from 0x63869D64`) that advances the **16-slot 3-axis ring buffer at `VA 0x6460C780` (`PA 0x0460C780`)** at an exact **60.00 Hz** cadence:
+- `0x63867F48`: Periodic Bonobo sync handler (called from `0x63869D64`) that advances the **16-slot 3-axis ring buffer at `VA 0x6460C780` (`PA 0x0460C780`)** at an exact **60.00 Hz** cadence:
   - `+0x00` (`uint16_t LE`): current write index `widx` (`0..15`).
   - `+0x08 + slot * 20`:
     - `+0x00` (`int16_t LE`): `gx` (Pitch, from `BNB3 + 0x2A`)
@@ -42,15 +45,18 @@ PA = VA - 0x60000000
 ## 3. Live Hardware Benchmarks & Dual-Gain Discovery
 
 ### 3.1 Hardware Rate Benchmark (`gyro_hz_bench.c`)
+
 Polling `PA 0x0460C780` over 2.0087 s confirmed **120** exact `widx` increments = **59.74–60.00 Hz** continuously (16 slots = 266 ms buffer, immune to Linux `HZ=100` 10 ms tick jitter).
 
-### 3.2 Resting Zero-Bias & Noise Floor (149 static frames)
+### 3.2 Resting Zero-Bias & Noise Floor (149 Static Frames)
+
 - `gx` (`BNB3+0x2A`, Pitch): mean `-25.98`, std `0.61 cnt` (`~0.04 °/s`)
 - `gy` (`BNB3+0x2C`, Yaw): mean `+29.09`, std `0.56 cnt` (`~0.04 °/s`)
 - `gz` (`BNB3+0x5C`, Roll): mean `+1906.92`, std `3.79 cnt` (`~0.08 °/s`)
 - `BNB1 +0x5A/5C/5E` (3-axis accel): `|a| ≈ 15,650..16,384 = 1g`
 
 ### 3.3 Dual-Gain Pitch/Yaw Channels
+
 During 3-axis calibration, `BNB3 +0x0C` and `BNB3 +0x0E` tracked `BNB3 +0x2A` and `+0x2C` with linear correlation **`r = 0.9804`** and **`r = 0.9755`** at **5.12× higher gain** (`~0.013 °/s/cnt`, full scale `±25 °/s`), while `BNB3 +0x2A/+0x2C` provide wide-range coverage (`±130 °/s`).
 
 ---

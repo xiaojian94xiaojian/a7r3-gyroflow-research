@@ -33,10 +33,11 @@ If you prefer an in-camera menu toggle inside the native **Tab 7 Extension Menu*
 - **Verified Physical 3-Axis Gyroscope & Accelerometer**: Reads the Bonobo 5-axis IBIS **60.00 Hz 16-slot hardware ring buffer (`PA 0x0460C780`)** fed by `BNB3 +0x2A/+0x2C/+0x5C` alongside the 3-axis accelerometer (`BNB1 +0x5A/+0x5C/+0x5E`).
 - **3-Axis Optical-Flow Calibration**: Verified exact Gyroflow orientation (`orientation,yxz`) and discovered the A7R3's **3.05× Roll sensor gain difference** (`Pitch/Yaw = 0.001200 rad/s/cnt`, `Roll = 0.000394 rad/s/cnt`), normalized on-camera into a uniform Gyroflow `.GCSV` v1.3 scale (`gscale = 0.000100 rad/s/cnt`).
 - **High-Gain Fine Channel Discovery**: Documented the hidden **5.12× high-gain fine Pitch/Yaw channels** (`BNB3 +0x0C/+0x0E`, `r = 0.9804` against coarse channels).
-- **Zero-Hook Pure-RAM Auto-Logger (`a7r3_gyro_rec.c`)**:
+- **Zero-Hook Pure-RAM Auto-Logger (`a7r3_gyro_rec.c`, v1.2)**:
   - Uses **zero `.text` / `.got` / vtable hooks** and coexists cleanly with `a7r3-ram-extension-menu`.
   - Features **0.50 s pre-roll + 0.50 s post-roll**, dynamic Q8 stillness zero-bias tracking, and exact 60.000000 Hz Bresenham timestamps (freestanding integer-only math, zero `libgcc` helpers).
-  - Automatically detects video recording start/stop and writes paired **`\GYRO\Cxxxx.GCSV`** files onto the SD card without modifying `PRIVATE\M4ROOT\CLIP`.
+  - Automatically reads live **lens model (`PA 0x04655C81`)**, **0.1 mm focal length (`PA 0x046117AE`)**, **Full-Frame / Super 35 crop & 4K / 1080p mode (`PA 0x045F7FF0`)**, and **IBIS ON/OFF** via read-only `/dev/mem`.
+  - Writes paired **`\GYRO\Cxxxx.GCSV`** and a zero-manual-input **`\GYRO\Cxxxx.gyroflow`** preset (exact rolling shutter readout time + analytical pinhole camera matrix) onto the SD card without modifying `PRIVATE\M4ROOT\CLIP`.
 
 ## Architecture & Data Flow
 
@@ -56,7 +57,10 @@ RTOS virtual addresses map to Linux `/dev/mem` physical addresses via `PA = VA -
 
 | Channel / Subsystem | `av-cam.bin` VA | `/dev/mem` PA | Format & Verified Calibration |
 | :--- | :--- | :--- | :--- |
-| **Bonobo 16-Slot 60 Hz Gyro Ring** | `0x6460C780` | `0x0460C780` | `u16 LE widx (0..15)`; `+8 + slot*20`: `s16 LE gx, gy, gz`, `u16 LE exe` (`0` = USB, `32` = LiveView/Rec) |
+| **Bonobo 16-Slot 60 Hz Gyro Ring** | `0x6460C780` | `0x0460C780` | `u16 LE widx (0..15)`; `+8 + slot*20`: `s16 LE gx, gy, gz`, `u16 LE flen_mm` (`0` in USB sleep) |
+| **Live Focal Length (0.1 mm)** | `0x646117AE` | `0x046117AE` | `u16 LE` live electronic lens focal length in `0.1 mm` (e.g. `750` = `75.0 mm`) |
+| **Live EXIF Lens Model** | `0x64655C81` | `0x04655C81` | NUL-terminated ASCII string (e.g. `"E 28-75mm F2.8-2.8"`) |
+| **Camera Context (`cam_ctx`)** | `0x645F7FF0` | `0x045F7FF0` | `+0x20` `mov_size` (`4`=4K), `+0x1E4` `eff_apsc` (`0`=FF/`1`=S35), `+0x820` movie IBIS ON/OFF |
 | **Pitch Gyro (Coarse)** | `0x640C371A` | `0x040C371A` (`BNB3+0x2A`) | `BE s16`, `0.001200 rad/s/cnt` (`0.06875 °/s/cnt`, `±130 °/s`) |
 | **Yaw Gyro (Coarse)** | `0x640C371C` | `0x040C371C` (`BNB3+0x2C`) | `BE s16`, `0.001200 rad/s/cnt` (`0.06875 °/s/cnt`, `±130 °/s`) |
 | **Roll Gyro (Dedicated)** | `0x640C374C` | `0x040C374C` (`BNB3+0x5C`) | `BE s16`, `0.000394 rad/s/cnt` (`0.02257 °/s/cnt`, `±50 °/s`, 3.05× gain) |
@@ -86,6 +90,7 @@ Verified on a stock **ILCE-7RM3 FW 3.10** (in-camera IBIS OFF) across 3 consecut
 | `C0009.MP4` | `\GYRO\C0009.GCSV` | `979` | Converged in **4.98 s** (`-110.19 ms` @ 5.86 s, `-104.86 ms` @ 11.19 s; **5.3 ms** drift) |
 | `C0010.MP4` | `\GYRO\C0010.GCSV` | `1,427` | Paired automatically |
 | `C0011.MP4` | `\GYRO\C0011.GCSV` | `1,083` | Paired automatically |
+| `C0012.MP4` (v1.2 @ 75mm) | `\GYRO\C0012.GCSV` + `.gyroflow` | `520` | Auto-read `75.0 mm` (`fx = 8022.28`), `24.5 ms` RS; zero-input sync `-93.03 ms` |
 
 ## Repository Structure
 
@@ -109,6 +114,7 @@ a7r3-gyroflow-research/
     ├── probe_gyro_live.py             # Build / arm / fetch live /dev/mem probe
     ├── deploy_gyro_rec.py             # Build / pure-RAM inject / status / stop standalone logger
     ├── read_sd_exfat_ro.py            # Strictly read-only exFAT reader over USB Service Terminal
+    ├── batch_gyroflow.py              # One-click SD card pairing & batch Gyroflow CLI auto-sync/render
     └── verify_gyro_optical_flow.py    # Pure ffmpeg + numpy 2D FFT optical-flow verifier
 ```
 
@@ -146,13 +152,22 @@ python tools/deploy_gyro_rec.py --stop
 
 ## Gyroflow Workflow
 
-1. Copy `PRIVATE/M4ROOT/CLIP/Cxxxx.MP4` and `GYRO/Cxxxx.GCSV` from your SD card.
-2. Open `Cxxxx.MP4` in **Gyroflow v1.7+**, then load `Cxxxx.GCSV` under **Motion Data**.
-3. Set **Rolling Shutter Correction (`frame_readout_time`)** for A7R3:
-   - **4K Full-Frame**: `24.5 ms`
-   - **4K Super 35 (APS-C)**: `~15.0 ms`
-4. Click **Auto Sync** — Gyroflow locks onto the 60 Hz Bonobo stream within seconds.
-5. **Recommended Shooting Tip**: Turn **OFF** in-camera IBIS (**SteadyShot**) when shooting for Gyroflow so sensor-shift compensation does not fight the physical gyro motion.
+### One-Click Batch Sync (v1.2 — Zero Manual Input)
+
+```bash
+# Inspect all paired clips and auto-captured lens/focal metadata on your SD card
+python tools/batch_gyroflow.py F:\
+
+# Batch auto-sync every clip using the on-camera Cxxxx.gyroflow preset (readout time + camera matrix pre-filled)
+python tools/batch_gyroflow.py F:\ --sync --out D:\a7r3_synced --gyroflow /path/to/Gyroflow
+```
+
+### Manual GUI Import
+
+1. Copy `PRIVATE/M4ROOT/CLIP/Cxxxx.MP4`, `GYRO/Cxxxx.GCSV`, and `GYRO/Cxxxx.gyroflow` from your SD card.
+2. Open `Cxxxx.MP4` in **Gyroflow v1.7+**, load `Cxxxx.GCSV` under **Motion Data**, then drag `Cxxxx.gyroflow` onto the window to auto-apply the exact rolling shutter readout time (`24.5 ms` 4K FF / `16.0 ms` 4K S35 / `13.6 ms` 1080p FF / `6.1 ms` 1080p S35) and analytical focal-length camera matrix.
+3. Click **Auto Sync** — Gyroflow locks onto the 60 Hz Bonobo stream within seconds.
+4. **Recommended Shooting Tip**: Turn **OFF** in-camera IBIS (**SteadyShot**) when shooting for Gyroflow so sensor-shift compensation does not fight the physical gyro motion.
 
 ## Documentation
 

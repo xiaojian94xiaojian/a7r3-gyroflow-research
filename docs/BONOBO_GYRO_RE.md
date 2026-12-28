@@ -36,9 +36,16 @@ PA = VA - 0x60000000
     - `+0x00` (`int16_t LE`): `gx` (Pitch, from `BNB3 + 0x2A`)
     - `+0x02` (`int16_t LE`): `gy` (Yaw, from `BNB3 + 0x2C`)
     - `+0x04` (`int16_t LE`): `gz` (Roll, from `BNB3 + 0x5C`)
-    - `+0x06` (`uint16_t LE`): `execnt` (`0` in USB mode, `32` during active Live-View / Recording)
+    - `+0x06` (`uint16_t LE`): `flen_mm` (live whole-mm focal length from `0x638BFBE4`, `0` during USB sleep)
     - `+0x08 / +0x0A`: secondary residual/target fields
 - `0x63867FFC / 0x6386801C / 0x63868040 / 0x63868058 / 0x63868070`: Ring-buffer getters used by downstream `GInv` (`PA 0x040E1530 / 0x040E17D8 / 0x0431CAC4`).
+- `0x638BFBE4`: Live focal-length helper reading **`VA 0x646117AE` (`PA 0x046117AE`, `uint16_t LE` in `0.1 mm`)** during active shooting (with manual-lens fallback at `cam_ctx + 0x828` / `0x810`).
+- `0x6384D3A8`: Populates the static NUL-terminated ASCII EXIF `LensModel` buffer at **`VA 0x64655C81` (`PA 0x04655C81`)**.
+- `0x63BC62D0`: Returns the global camera context **`VA 0x645F7FF0` (`PA 0x045F7FF0`)**:
+  - `+0x020` (`uint32_t`): `mov_size_req` (`4` = 4K `3840×2160`, other = `1080p`)
+  - `+0x024` (`uint32_t`): `frate_req`
+  - `+0x1E4` (`uint8_t`): effective APS-C / Super 35 crop active flag (`0` = Full-Frame, non-zero = Super 35)
+  - `+0x820` (`uint32_t`): `steadyshot_info_movie` (`0` = IBIS OFF, non-zero = IBIS ON)
 
 ---
 

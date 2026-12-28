@@ -33,10 +33,11 @@
 - **定位 A7R3 物理三轴陀螺仪与加速度计**：发现 Bonobo 五轴防抖系统实时维护的 **60.00 Hz 16 槽硬件环形缓冲区（`PA 0x0460C780`）**，同步汇聚 `BNB3 +0x2A/+0x2C/+0x5C` 三轴陀螺仪与 `BNB1 +0x5A/+0x5C/+0x5E` 三轴加速度计。
 - **Gyroflow 光流三轴闭环标定**：验证精确轴向配置为 `orientation,yxz`，并首次发现 A7R3 横滚轴（Roll）存在 **3.05 倍高增益差异**（俯仰/偏航为 `0.001200 rad/s/cnt`，横滚为 `0.000394 rad/s/cnt`）；机内实时归一化输出标准 `.GCSV` v1.3（统一 `gscale = 0.000100 rad/s/cnt`）。
 - **发现 5.12 倍高精俯仰/偏航副通道**：定位并实测验证了 `BNB3 +0x0C/+0x0E` 高灵敏度细调通道（与主通道线性相关系数达 `r = 0.9804`）。
-- **零 Hook 纯内存自动记录器（`a7r3_gyro_rec.c`）**：
+- **零 Hook 纯内存自动记录器（`a7r3_gyro_rec.c`，v1.2）**：
   - **不修改任何 `.text` / `.got` / 虚表**，可与 `a7r3-ram-extension-menu` 完美共存。
   - 内置 **0.50 秒预滚（Pre-roll）+ 0.50 秒尾部缓停（Post-roll）**、Q8 定点动态静止零偏追踪，以及零浮点、零 `libgcc` 依赖的 60.000000 Hz Bresenham 精确时间戳。
-  - 自动检测每次录制的开始与结束，直接写入 SD 卡 **`\GYRO\Cxxxx.GCSV`**，不改动原生 `PRIVATE\M4ROOT\CLIP` 目录结构。
+  - 经只读 `/dev/mem` 自动采集实时**镜头型号（`PA 0x04655C81`）**、**0.1 mm 精度焦距（`PA 0x046117AE`）**、**全画幅/Super 35 与 4K/1080p 模式（`PA 0x045F7FF0`）**及**机身防抖开关状态**。
+  - 停录时自动写入配对的 **`\GYRO\Cxxxx.GCSV`** 与零手填 **`\GYRO\Cxxxx.gyroflow`** 预设（含精准果冻读出时间与解析针孔内参矩阵），不改动原生 `PRIVATE\M4ROOT\CLIP` 目录结构。
 
 ## 工作原理与数据流
 
@@ -56,7 +57,10 @@ RTOS 虚拟地址到 Linux `/dev/mem` 物理地址的换算关系为 `PA = VA - 
 
 | 通道 / 子系统 | `av-cam.bin` 虚拟地址 | `/dev/mem` 物理地址 | 数据格式与实测标定 |
 | :--- | :--- | :--- | :--- |
-| **Bonobo 16 槽 60 Hz 陀螺仪环** | `0x6460C780` | `0x0460C780` | `u16 LE widx (0..15)`；`+8 + slot*20`：`s16 LE gx, gy, gz`、`u16 LE exe`（`0`=USB，`32`=取景/录制） |
+| **Bonobo 16 槽 60 Hz 陀螺仪环** | `0x6460C780` | `0x0460C780` | `u16 LE widx (0..15)`；`+8 + slot*20`：`s16 LE gx, gy, gz`、`u16 LE flen_mm`（USB 休眠为 `0`） |
+| **实时电子镜头焦距（0.1 mm）** | `0x646117AE` | `0x046117AE` | `u16 LE`，单位 `0.1 mm`（如 `750` = `75.0 mm`） |
+| **实时 EXIF 镜头型号** | `0x64655C81` | `0x04655C81` | `\0` 结尾 ASCII 字符串（如 `"E 28-75mm F2.8-2.8"`） |
+| **相机状态上下文（`cam_ctx`）** | `0x645F7FF0` | `0x045F7FF0` | `+0x20` `mov_size`（`4`=4K）、`+0x1E4` `eff_apsc`（`0`=FF/`1`=S35）、`+0x820` 视频防抖状态 |
 | **俯仰陀螺仪（Pitch 主通道）** | `0x640C371A` | `0x040C371A`（`BNB3+0x2A`） | `BE s16`，`0.001200 rad/s/cnt`（`0.06875 °/s/cnt`，量程 `±130 °/s`） |
 | **偏航陀螺仪（Yaw 主通道）** | `0x640C371C` | `0x040C371C`（`BNB3+0x2C`） | `BE s16`，`0.001200 rad/s/cnt`（`0.06875 °/s/cnt`，量程 `±130 °/s`） |
 | **横滚陀螺仪（Roll 独立通道）** | `0x640C374C` | `0x040C374C`（`BNB3+0x5C`） | `BE s16`，`0.000394 rad/s/cnt`（`0.02257 °/s/cnt`，量程 `±50 °/s`，3.05× 增益） |
@@ -86,6 +90,7 @@ RTOS 虚拟地址到 Linux `/dev/mem` 物理地址的换算关系为 `PA = VA - 
 | `C0009.MP4` | `\GYRO\C0009.GCSV` | `979` | **4.98 秒**完成自动同步（5.86s 处 `-110.19 ms`，11.19s 处 `-104.86 ms`，全程漂移仅 **5.3 ms**） |
 | `C0010.MP4` | `\GYRO\C0010.GCSV` | `1,427` | 自动配对保存成功 |
 | `C0011.MP4` | `\GYRO\C0011.GCSV` | `1,083` | 自动配对保存成功 |
+| `C0012.MP4`（v1.2 @ 75mm） | `\GYRO\C0012.GCSV` + `.gyroflow` | `520` | 自动读出 `75.0 mm`（`fx = 8022.28`）、`24.5 ms` 果冻时间；零手填同步 `-93.03 ms` |
 
 ## 目录结构
 
@@ -109,6 +114,7 @@ a7r3-gyroflow-research/
     ├── probe_gyro_live.py             # 实机探针编译 / 触发 / 拉取工具
     ├── deploy_gyro_rec.py             # 独立记录器编译 / 纯内存注入 / 状态查看 / 停止工具
     ├── read_sd_exfat_ro.py            # 基于 USB 工程终端的严格只读 exFAT 读取器
+    ├── batch_gyroflow.py              # SD 卡一键配对与 Gyroflow CLI 批量自动同步/渲染脚本
     └── verify_gyro_optical_flow.py    # 纯 ffmpeg + numpy 二维 FFT 光流标定验证脚本
 ```
 
@@ -146,13 +152,22 @@ python tools/deploy_gyro_rec.py --stop
 
 ## Gyroflow 导入与拍摄建议
 
-1. 从 SD 卡拷出 `PRIVATE/M4ROOT/CLIP/Cxxxx.MP4` 与对应的 `GYRO/Cxxxx.GCSV`。
-2. 在 **Gyroflow v1.7+** 中导入视频后，在 **运动数据（Motion Data）** 中加载对应的 `.GCSV` 文件。
-3. 手动填写 A7R3 的**果冻效应读出时间（`frame_readout_time`）**：
-   - **4K 全画幅**：`24.5 ms`
-   - **4K Super 35（APS-C）**：约 `15.0 ms`
-4. 点击 **自动同步（Auto Sync）** 即可在数秒内完成高精度时间对齐。
-5. **拍摄建议**：使用 Gyroflow 后期增稳时，建议**关闭机身防抖（SteadyShot）**，避免传感器机械位移与物理陀螺仪角速度相互抵消导致画面边缘轻微果冻或反相抖动。
+### 一键批量零手填同步（v1.2 推荐）
+
+```bash
+# 查看 SD 卡上所有自动配对的素材及机内记录的镜头/焦距元数据
+python tools/batch_gyroflow.py F:\
+
+# 结合机内自动生成的 Cxxxx.gyroflow 预设批量自动同步（免手填果冻时间与内参）
+python tools/batch_gyroflow.py F:\ --sync --out D:\a7r3_synced --gyroflow /path/to/Gyroflow
+```
+
+### 手动 GUI 导入
+
+1. 从 SD 卡拷出 `PRIVATE/M4ROOT/CLIP/Cxxxx.MP4`、`GYRO/Cxxxx.GCSV` 与 `GYRO/Cxxxx.gyroflow`。
+2. 在 **Gyroflow v1.7+** 中导入视频后加载 `.GCSV`，再把同名的 `.gyroflow` 预设拖入窗口，即可自动填入精确果冻读出时间（4K 全画幅 `24.5 ms` / 4K Super 35 `16.0 ms` / 1080p 全画幅 `13.6 ms` / 1080p Super 35 `6.1 ms`）与对应焦距的解析内参矩阵。
+3. 点击 **自动同步（Auto Sync）** 即可在数秒内完成高精度时间对齐。
+4. **拍摄建议**：使用 Gyroflow 后期增稳时，建议**关闭机身防抖（SteadyShot）**，避免传感器机械位移与物理陀螺仪角速度相互抵消导致画面边缘轻微果冻或反相抖动。
 
 ## 技术文档
 

@@ -1,17 +1,20 @@
 /*
- * Sony A7R3 (ILCE-7RM3 FW 3.10) — Pure-RAM Automatic Gyroflow .gcsv Sidecar Logger
+ * Sony A7R3 (ILCE-7RM3 FW 3.10) — Pure-RAM Automatic Gyroflow .gcsv + .gyroflow Logger (v1.2)
  *
  * Strictly zero Flash writes & zero code/GOT/vtable hooks:
  *   - Runs as a low-overhead pthread daemon inside im.elf from /tmp_bt.
  *   - Reads the verified 60.00 Hz Bonobo 16-slot hardware 3-axis gyro ring
- *     at PA 0x0460C780 and 3-axis accelerometer at BNB1 +0x5A/5C/5E via
- *     strictly O_RDONLY /dev/mem + PROT_READ.
+ *     at PA 0x0460C780, 3-axis accelerometer at BNB1 +0x5A/5C/5E, live camera
+ *     context at PA 0x045F7FF0 (4K/1080p, FF/Super35 crop, IBIS ON/OFF),
+ *     live 0.1 mm focal length at PA 0x046117AE, and live lens model string
+ *     at PA 0x04655C81 via strictly O_RDONLY /dev/mem + PROT_READ.
  *   - Monitors Sony native movie recording state via viewUnified2.so
  *     (WrapperSettingUtil::isMovieRecording + CmnModelAndTreeId m00b state).
  *   - On every recording stop, locates the newest Cxxxx.MP4 on the mounted
  *     SD card (/dev/mmc* guard — never touches internal /dev/nflash*) and
- *     writes calibrated Gyroflow v1.3 sidecar \GYRO\Cxxxx.GCSV (orientation=yxz,
- *     tscale=1e-6, gscale=1e-4, ascale=1/16384) via Sony native exFAT/FAT32 APIs.
+ *     writes calibrated Gyroflow v1.3 sidecar \GYRO\Cxxxx.GCSV plus a
+ *     zero-manual-input \GYRO\Cxxxx.gyroflow preset (exact readout time,
+ *     live focal length, crop factor, and analytical pinhole camera matrix).
  *
  * Gates (under /tmp_bt):
  *   /tmp_bt/gyro_rec_arm  : required at dlopen time to start daemon
@@ -27,11 +30,17 @@
 #define GATE_OFF        "/tmp_bt/gyro_rec_off"
 #define GATE_QUIT       "/tmp_bt/gyro_rec_quit"
 
-/* Verified A7R3 FW 3.10 physical addresses (O_RDONLY /dev/mem) */
+/* Verified A7R3 FW 3.10 physical addresses (O_RDONLY /dev/mem, PA = VA - 0x60000000) */
 #define PA_BONOBO_PAGE  0x040C3000u
 #define OFF_BNB1        0x5F0u          /* +0x5A/+0x5C/+0x5E = BE s16 3-axis accel */
+#define PA_CAM_CTX_PG   0x045F7000u     /* 2 pages (8 KiB); cam_ctx starts at +0xFF0 */
+#define OFF_CAM_CTX     0xFF0u          /* +0x20 mov_size, +0x24 frate, +0x1E4 eff_apsc, +0x820 ss_mov */
 #define PA_RING_PAGE    0x0460C000u
-#define OFF_GYRO_RING   0x780u          /* u16 LE widx; +8 + slot*20: gx, gy, gz, exe */
+#define OFF_GYRO_RING   0x780u          /* u16 LE widx; +8 + slot*20: gx, gy, gz, flen_mm */
+#define PA_FLEN_PAGE    0x04611000u
+#define OFF_FLEN_01MM   0x7AEu          /* u16 LE live electronic focal length in 0.1 mm */
+#define PA_LENS_STR_PG  0x04655000u
+#define OFF_LENS_STR    0xC81u          /* NUL-terminated live EXIF LensModel ASCII string */
 
 /* Verified A7R3 FW 3.10 viewUnified2.so offsets (movie recording state) */
 #define VU2_IS_MOVIE_REC_REAL   0x002e09ffUL
@@ -71,7 +80,7 @@
 /* 30 minutes @ 60 Hz = 108,000 samples (~1.24 MiB anonymous RAM buffer) */
 #define MAX_REC_SAMPLES         108000u
 #define PREROLL_SAMPLES         30u     /* 0.50 s pre-roll before rec flag rises */
-#define POSTROLL_SAMPLES        30u     /* 0.50 s post-roll after rec flag drops (covers final GOP!) */
+#define POSTROLL_SAMPLES        30u     /* 0.50 s post-roll after rec flag drops */
 #define STILL_WIN               30u     /* 0.50 s stillness window for bias tracking */
 #define WRITE_CHUNK_CAP         8192u
 
@@ -120,6 +129,17 @@ struct gyro_sample {
     int16_t ax;
     int16_t ay;
     int16_t az;
+};
+
+struct clip_meta {
+    char lens_name[48];
+    uint32_t fl10;          /* focal length in 0.1 mm (e.g. 350 = 35.0 mm) */
+    uint32_t fl10_min;
+    uint32_t fl10_max;
+    uint32_t mov_size;      /* 4 = 4K (3840x2160), else 1080p (1920x1080) */
+    uint32_t frate_req;
+    uint8_t is_apsc;        /* 0 = Full-Frame, 1 = Super35 / APS-C */
+    uint8_t ibis_on;        /* 0 = SteadyShot OFF, 1 = ON */
 };
 
 /* Resolved Sony symbols */
@@ -188,6 +208,35 @@ static int16_t rd_le16(const volatile uint8_t *p, uint32_t off)
     return (int16_t)(p[off] | ((uint16_t)p[off + 1u] << 8));
 }
 
+static uint32_t rd_le32(const volatile uint8_t *p, uint32_t off)
+{
+    return (uint32_t)p[off] |
+           ((uint32_t)p[off + 1u] << 8) |
+           ((uint32_t)p[off + 2u] << 16) |
+           ((uint32_t)p[off + 3u] << 24);
+}
+
+/* Freestanding 32-bit unsigned division (zero libgcc __aeabi_uidiv) */
+static uint32_t u32_div(uint32_t num, uint32_t den, uint32_t *out_rem)
+{
+    uint32_t q = 0u;
+    uint32_t r = 0u;
+    int i;
+    if (den == 0u) {
+        if (out_rem) *out_rem = 0u;
+        return 0u;
+    }
+    for (i = 31; i >= 0; i--) {
+        r = (r << 1) | ((num >> (unsigned)i) & 1u);
+        if (r >= den) {
+            r -= den;
+            q |= (1u << (unsigned)i);
+        }
+    }
+    if (out_rem) *out_rem = r;
+    return q;
+}
+
 static char up_ch(char c)
 {
     return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
@@ -232,18 +281,9 @@ static unsigned fmt_u32(char *dst, uint32_t v)
         return 1u;
     }
     while (v) {
-        uint32_t q = 0u, r = v;
-        while (r >= 1000000000u) { r -= 1000000000u; q += 100000000u; }
-        while (r >= 100000000u)  { r -= 100000000u;  q += 10000000u;  }
-        while (r >= 10000000u)   { r -= 10000000u;   q += 1000000u;   }
-        while (r >= 1000000u)    { r -= 1000000u;    q += 100000u;    }
-        while (r >= 100000u)     { r -= 100000u;     q += 10000u;     }
-        while (r >= 10000u)      { r -= 10000u;      q += 1000u;      }
-        while (r >= 1000u)       { r -= 1000u;       q += 100u;       }
-        while (r >= 100u)        { r -= 100u;        q += 10u;        }
-        while (r >= 10u)         { r -= 10u;         q += 1u;         }
+        uint32_t r = 0u;
+        v = u32_div(v, 10u, &r);
         b[k++] = (char)('0' + r);
-        v = q;
     }
     for (i = 0; i < k; i++)
         dst[i] = b[k - 1u - i];
@@ -259,6 +299,34 @@ static unsigned fmt_i32(char *dst, int32_t v)
     return fmt_u32(dst, (uint32_t)v);
 }
 
+/* Format fixed-point value with 1 decimal digit (val_x10 -> "24.5") */
+static unsigned fmt_x10(char *dst, uint32_t val_x10)
+{
+    uint32_t rem = 0u;
+    uint32_t ip = u32_div(val_x10, 10u, &rem);
+    unsigned n = fmt_u32(dst, ip);
+    dst[n++] = '.';
+    dst[n++] = (char)('0' + rem);
+    return n;
+}
+
+/* Format fixed-point value with 2 decimal digits (val_x100 -> "3743.73") */
+static unsigned fmt_x100(char *dst, uint32_t ip, uint32_t frac2)
+{
+    uint32_t d1 = 0u, d0 = 0u;
+    unsigned n;
+    if (frac2 >= 100u) {
+        ip += 1u;
+        frac2 -= 100u;
+    }
+    d1 = u32_div(frac2, 10u, &d0);
+    n = fmt_u32(dst, ip);
+    dst[n++] = '.';
+    dst[n++] = (char)('0' + d1);
+    dst[n++] = (char)('0' + d0);
+    return n;
+}
+
 static void fmt_4digits(char *dst, int num)
 {
     int d3 = 0, d2 = 0, d1 = 0, d0;
@@ -272,6 +340,93 @@ static void fmt_4digits(char *dst, int num)
     dst[1] = (char)('0' + d2);
     dst[2] = (char)('0' + d1);
     dst[3] = (char)('0' + d0);
+}
+
+/* Read sanitized live EXIF lens model string from PA 0x04655C81 */
+static void read_live_lens_name(const volatile uint8_t *p_lens_pg,
+                                char *out, unsigned cap)
+{
+    unsigned n = 0u;
+    if (!out || cap < 16u)
+        return;
+    out[0] = '\0';
+    if (p_lens_pg) {
+        const volatile uint8_t *s = p_lens_pg + OFF_LENS_STR;
+        unsigned i;
+        for (i = 0u; i < cap - 1u; i++) {
+            uint8_t c = s[i];
+            if (c == 0u)
+                break;
+            if (c < 0x20u || c > 0x7Eu) {
+                n = 0u;
+                break;
+            }
+            /* Sanitize CSV/JSON delimiters */
+            if (c == '"' || c == '\\' || c == ',')
+                c = ' ';
+            out[n++] = (char)c;
+        }
+        while (n > 0u && out[n - 1u] == ' ')
+            n--;
+        out[n] = '\0';
+    }
+    if (n < 2u) {
+        unsigned k = fmt_str(out, "Manual Lens");
+        out[k] = '\0';
+    }
+}
+
+static uint32_t read_live_fl10(const volatile uint8_t *p_flen,
+                               const volatile uint8_t *cam_ctx,
+                               uint16_t ring_flen_mm)
+{
+    if (p_flen) {
+        uint16_t v = (uint16_t)rd_le16(p_flen, OFF_FLEN_01MM);
+        if (v >= 50u && v <= 12000u)
+            return (uint32_t)v;
+    }
+    if (ring_flen_mm >= 5u && ring_flen_mm <= 1200u)
+        return (uint32_t)ring_flen_mm * 10u;
+    if (cam_ctx) {
+        uint16_t mfl = (uint16_t)rd_le16(cam_ctx, 0x828u);
+        if (mfl >= 8u && mfl <= 1200u)
+            return (uint32_t)mfl * 10u;
+        mfl = (uint16_t)rd_le16(cam_ctx, 0x810u);
+        if (mfl >= 8u && mfl <= 1200u)
+            return (uint32_t)mfl * 10u;
+    }
+    return 0u;
+}
+
+static void capture_clip_meta_start(const volatile uint8_t *cam_ctx,
+                                    const volatile uint8_t *p_lens_pg,
+                                    const volatile uint8_t *p_flen,
+                                    uint16_t ring_flen_mm,
+                                    struct clip_meta *m)
+{
+    uint32_t fl10;
+    mem_zero(m, sizeof(*m));
+    read_live_lens_name(p_lens_pg, m->lens_name, sizeof(m->lens_name));
+    if (cam_ctx) {
+        m->mov_size  = rd_le32(cam_ctx, 0x20u);
+        m->frate_req = rd_le32(cam_ctx, 0x24u);
+        m->is_apsc   = cam_ctx[0x1E4u] ? 1u : 0u;
+        m->ibis_on   = (rd_le32(cam_ctx, 0x820u) != 0u) ? 1u : 0u;
+    } else {
+        m->mov_size  = 4u;
+    }
+    fl10 = read_live_fl10(p_flen, cam_ctx, ring_flen_mm);
+    m->fl10 = fl10;
+    m->fl10_min = fl10;
+    m->fl10_max = fl10;
+}
+
+static uint32_t calc_readout_x10(const struct clip_meta *m)
+{
+    int is_4k = (m->mov_size == 4u);
+    if (is_4k)
+        return m->is_apsc ? 160u : 245u; /* 16.0 ms S35 4K, 24.5 ms FF 4K */
+    return m->is_apsc ? 61u : 136u;      /* 6.1 ms S35 1080p, 13.6 ms FF 1080p */
 }
 
 static void resolve_sony_apis(void)
@@ -302,11 +457,11 @@ static void resolve_sony_apis(void)
                     a7r3_pm_readable(p_mod,  4u) && *p_mod  == 0xe28fc607u &&
                     a7r3_pm_readable(p_find, 6u) &&
                     p_find[0] == 0xb580u && p_find[1] == 0x2201u && p_find[2] == 0xaf00u) {
-                    g_plist_ctor     = (plist_ctor_fn)(uintptr_t)(vu2 + VU2_PLT_PLIST_CTOR);
-                    g_get_model_info = (get_model_info_fn)(uintptr_t)(vu2 + VU2_PLT_GET_MODEL_INFO);
-                    g_plist_dtor     = (plist_dtor_fn)(uintptr_t)(vu2 + VU2_PLT_PLIST_DTOR);
-                    g_plist_find     = (plist_find_fn)(uintptr_t)(vu2 + VU2_PLIST_FIND);
-                    g_model_id_inst  = (model_id_inst_fn)(uintptr_t)(vu2 + VU2_PLT_MODEL_ID_INST);
+                    g_plist_ctor      = (plist_ctor_fn)(uintptr_t)(vu2 + VU2_PLT_PLIST_CTOR);
+                    g_get_model_info  = (get_model_info_fn)(uintptr_t)(vu2 + VU2_PLT_GET_MODEL_INFO);
+                    g_plist_dtor      = (plist_dtor_fn)(uintptr_t)(vu2 + VU2_PLT_PLIST_DTOR);
+                    g_plist_find      = (plist_find_fn)(uintptr_t)(vu2 + VU2_PLIST_FIND);
+                    g_model_id_inst   = (model_id_inst_fn)(uintptr_t)(vu2 + VU2_PLT_MODEL_ID_INST);
                     g_get_movie_model = (get_movie_model_fn)(uintptr_t)(vu2 + VU2_PLT_GET_MOVIE_MODEL);
                     g_m00b_ready = 1;
                     a7r3_log_str("GYRO_M00B_READY=1\n");
@@ -485,18 +640,117 @@ static int flush_chunk(uint8_t fs_type, void *fp, const char *buf, unsigned len)
     return 0;
 }
 
-/* Stream calibrated Gyroflow v1.3 .gcsv to \GYRO\<Cxxxx|Gxxxx>.GCSV on the SD card */
-static int save_recording_to_sd(const struct gyro_sample *samples, uint32_t count)
+/* Write companion \GYRO\Cxxxx.gyroflow preset (analytical pinhole camera matrix + exact readout) */
+static void save_gyroflow_preset_locked(char drv_ch, uint8_t fs_type,
+                                        const char *stem5, const struct clip_meta *meta)
+{
+    char ppath[48];
+    void *fp = NULL;
+    unsigned pos = 0u;
+    uint32_t fl10 = meta->fl10 ? meta->fl10 : 500u;
+    uint32_t is_4k = (meta->mov_size == 4u) ? 1u : 0u;
+    uint32_t vw = is_4k ? 3840u : 1920u;
+    uint32_t vh = is_4k ? 2160u : 1080u;
+    uint32_t cx = vw >> 1;
+    uint32_t cy = vh >> 1;
+    uint32_t sensor_w_x10 = meta->is_apsc ? 235u : 359u; /* 23.5 mm S35, 35.9 mm FF */
+    uint32_t readout_x10 = calc_readout_x10(meta);
+    uint32_t num = fl10 * vw;
+    uint32_t rem = 0u;
+    uint32_t fx_int = u32_div(num, sensor_w_x10, &rem);
+    uint32_t fx_frac = u32_div(rem * 100u + (sensor_w_x10 >> 1), sensor_w_x10, NULL);
+
+    ppath[0] = drv_ch; ppath[1] = ':'; ppath[2] = '\\';
+    pos = 3u;
+    pos += fmt_str(ppath + pos, "GYRO\\");
+    pos += fmt_str(ppath + pos, stem5);
+    pos += fmt_str(ppath + pos, ".gyroflow");
+    ppath[pos] = '\0';
+
+    if (fs_type != 0x10u)
+        fp = g_pf2_fopen(ppath, "w");
+    else
+        fp = g_tntfs_fopen(ppath, "w+");
+    if (!fp)
+        return;
+
+    pos = 0u;
+    pos += fmt_str(g_chunk_buf + pos, "{\n  \"title\": \"Gyroflow data file\",\n  \"version\": 4,\n  \"calibration_data\": {\n    \"name\": \"Sony ILCE-7RM3 | ");
+    pos += fmt_str(g_chunk_buf + pos, meta->lens_name);
+    pos += fmt_str(g_chunk_buf + pos, " | ");
+    pos += fmt_x10(g_chunk_buf + pos, fl10);
+    pos += fmt_str(g_chunk_buf + pos, meta->is_apsc ? "mm S35 " : "mm FF ");
+    pos += fmt_str(g_chunk_buf + pos, is_4k ? "4K\",\n" : "1080p\",\n");
+    pos += fmt_str(g_chunk_buf + pos, "    \"camera_brand\": \"Sony\",\n    \"camera_model\": \"ILCE-7RM3\",\n    \"lens_model\": \"");
+    pos += fmt_str(g_chunk_buf + pos, meta->lens_name);
+    pos += fmt_str(g_chunk_buf + pos, "\",\n    \"camera_setting\": \"");
+    pos += fmt_str(g_chunk_buf + pos, meta->is_apsc ? "S35 " : "FF ");
+    pos += fmt_str(g_chunk_buf + pos, is_4k ? "4K " : "1080p ");
+    pos += fmt_x10(g_chunk_buf + pos, fl10);
+    pos += fmt_str(g_chunk_buf + pos, meta->ibis_on ? "mm IBIS_ON\",\n" : "mm IBIS_OFF\",\n");
+    pos += fmt_str(g_chunk_buf + pos, "    \"calib_dimension\": {\"w\": ");
+    pos += fmt_u32(g_chunk_buf + pos, vw);
+    pos += fmt_str(g_chunk_buf + pos, ", \"h\": ");
+    pos += fmt_u32(g_chunk_buf + pos, vh);
+    pos += fmt_str(g_chunk_buf + pos, "},\n    \"orig_dimension\": {\"w\": ");
+    pos += fmt_u32(g_chunk_buf + pos, vw);
+    pos += fmt_str(g_chunk_buf + pos, ", \"h\": ");
+    pos += fmt_u32(g_chunk_buf + pos, vh);
+    pos += fmt_str(g_chunk_buf + pos, "},\n    \"frame_readout_time\": ");
+    pos += fmt_x10(g_chunk_buf + pos, readout_x10);
+    pos += fmt_str(g_chunk_buf + pos, ",\n    \"focal_length\": ");
+    pos += fmt_x10(g_chunk_buf + pos, fl10);
+    pos += fmt_str(g_chunk_buf + pos, ",\n    \"crop_factor\": ");
+    pos += fmt_str(g_chunk_buf + pos, meta->is_apsc ? "1.53" : "1.0");
+    pos += fmt_str(g_chunk_buf + pos, ",\n    \"fisheye_params\": {\n      \"camera_matrix\": [\n        [");
+    pos += fmt_x100(g_chunk_buf + pos, fx_int, fx_frac);
+    pos += fmt_str(g_chunk_buf + pos, ", 0.0, ");
+    pos += fmt_u32(g_chunk_buf + pos, cx);
+    pos += fmt_str(g_chunk_buf + pos, ".0],\n        [0.0, ");
+    pos += fmt_x100(g_chunk_buf + pos, fx_int, fx_frac);
+    pos += fmt_str(g_chunk_buf + pos, ", ");
+    pos += fmt_u32(g_chunk_buf + pos, cy);
+    pos += fmt_str(g_chunk_buf + pos, ".0],\n        [0.0, 0.0, 1.0]\n      ],\n      \"distortion_coeffs\": [0.0, 0.0, 0.0, 0.0]\n    }\n  },\n");
+    pos += fmt_str(g_chunk_buf + pos, "  \"stabilization\": {\n    \"frame_readout_time\": ");
+    pos += fmt_x10(g_chunk_buf + pos, readout_x10);
+    pos += fmt_str(g_chunk_buf + pos, ",\n    \"frame_readout_direction\": \"TopToBottom\"\n  },\n");
+    pos += fmt_str(g_chunk_buf + pos,
+        "  \"synchronization\": {\n"
+        "    \"do_autosync\": true,\n"
+        "    \"auto_sync_points\": true,\n"
+        "    \"max_sync_points\": 5,\n"
+        "    \"initial_offset\": -0.5,\n"
+        "    \"search_size\": 1.5,\n"
+        "    \"time_per_syncpoint\": 1.5,\n"
+        "    \"every_nth_frame\": 1,\n"
+        "    \"of_method\": 2,\n"
+        "    \"offset_method\": 3\n"
+        "  }\n}\n");
+
+    (void)flush_chunk(fs_type, fp, g_chunk_buf, pos);
+    if (fs_type != 0x10u) {
+        if (g_pf2_fsync) (void)g_pf2_fsync(fp);
+        g_pf2_fclose(fp);
+    } else {
+        if (g_tntfs_fsync) (void)g_tntfs_fsync(fp);
+        g_tntfs_fclose(fp);
+    }
+}
+
+/* Stream calibrated Gyroflow v1.3 .gcsv + .gyroflow preset to \GYRO\<Cxxxx|Gxxxx> on SD card */
+static int save_recording_to_sd(const struct gyro_sample *samples, uint32_t count,
+                                const struct clip_meta *meta)
 {
     unsigned drives;
     int best_drive = -1;
     int best_clip = -1;
     int first_mmc_drive = -1;
     int i;
-    char drv_ch;
+    char drv_ch, eff_ch;
     void *drv = NULL;
     int mutex_id = 0;
     uint8_t fs_type = 0;
+    char stem[8];
     char fname[24];
     char dpath[24];
     char fpath[48];
@@ -504,6 +758,7 @@ static int save_recording_to_sd(const struct gyro_sample *samples, uint32_t coun
     unsigned pos = 0u;
     uint32_t t_us = 0u;
     uint32_t t_frac = 0u;
+    uint32_t readout_x10 = calc_readout_x10(meta);
     int err = 0;
     int32_t bx_q8 = g_bx_q8;
     int32_t by_q8 = g_by_q8;
@@ -541,27 +796,30 @@ static int save_recording_to_sd(const struct gyro_sample *samples, uint32_t coun
 
     drv_ch = (char)('A' + best_drive);
     if (best_clip >= 0) {
-        fname[0] = 'C';
-        fmt_4digits(fname + 1, best_clip);
+        stem[0] = 'C';
+        fmt_4digits(stem + 1, best_clip);
     } else {
-        fname[0] = 'G';
-        fmt_4digits(fname + 1, (int)(g_fallback_seq++));
+        stem[0] = 'G';
+        fmt_4digits(stem + 1, (int)(g_fallback_seq++));
     }
+    stem[5] = '\0';
+    fmt_str(fname, stem);
     fmt_str(fname + 5, ".GCSV");
     fname[10] = '\0';
 
     if (acquire_sd_drive(drv_ch, &drv, &mutex_id, &fs_type) != 0)
         return -3;
 
+    eff_ch = drv_ch;
     if (fs_type != 0x10u) {
         char pf = *((const char *)drv + 0x0a);
         void *ctx = *(void *const *)((const uint8_t *)drv + 0x250);
-        if (pf < 'A' || pf > 'Z') pf = drv_ch;
+        if (pf >= 'A' && pf <= 'Z') eff_ch = pf;
         g_fsys_set_ctx(ctx);
-        dpath[0] = pf; dpath[1] = ':'; dpath[2] = '\\';
+        dpath[0] = eff_ch; dpath[1] = ':'; dpath[2] = '\\';
         fmt_str(dpath + 3, "GYRO"); dpath[7] = '\0';
         if (g_pf2_mkdir) (void)g_pf2_mkdir(dpath);
-        fpath[0] = pf; fpath[1] = ':'; fpath[2] = '\\';
+        fpath[0] = eff_ch; fpath[1] = ':'; fpath[2] = '\\';
         fmt_str(fpath + 3, "GYRO\\");
         fmt_str(fpath + 8, fname); fpath[18] = '\0';
         fp = g_pf2_fopen(fpath, "w");
@@ -581,13 +839,28 @@ static int save_recording_to_sd(const struct gyro_sample *samples, uint32_t coun
         return -4;
     }
 
-    /* Gyroflow IMU LOG v1.3 Header (verified A7R3 FW3.10 orientation=yxz) */
+    /* Gyroflow IMU LOG v1.3 Header (< 360 bytes so all keys fit inside telemetry-parser's 500B detect window) */
     pos += fmt_str(g_chunk_buf + pos,
         "GYROFLOW IMU LOG\n"
         "version,1.3\n"
         "id,sony_ilce_7rm3_fw310_bonobo60\n"
         "orientation,yxz\n"
-        "note,Sony A7R3 FW3.10 Pure-RAM 60Hz Bonobo gyro\n"
+        "frame_readout_time,");
+    pos += fmt_x10(g_chunk_buf + pos, readout_x10);
+    pos += fmt_str(g_chunk_buf + pos, "\nframe_readout_direction,0\nlens_model,");
+    pos += fmt_str(g_chunk_buf + pos, meta->lens_name);
+    pos += fmt_str(g_chunk_buf + pos, "\nfocal_length,");
+    pos += fmt_x10(g_chunk_buf + pos, meta->fl10 ? meta->fl10 : 500u);
+    pos += fmt_str(g_chunk_buf + pos, "\nnote,A7R3 ");
+    pos += fmt_str(g_chunk_buf + pos, meta->is_apsc ? "S35 " : "FF ");
+    pos += fmt_str(g_chunk_buf + pos, (meta->mov_size == 4u) ? "4K " : "1080p ");
+    pos += fmt_x10(g_chunk_buf + pos, meta->fl10_min ? meta->fl10_min : (meta->fl10 ? meta->fl10 : 500u));
+    if (meta->fl10_max > meta->fl10_min + 5u) {
+        g_chunk_buf[pos++] = '-';
+        pos += fmt_x10(g_chunk_buf + pos, meta->fl10_max);
+    }
+    pos += fmt_str(g_chunk_buf + pos, meta->ibis_on ? "mm IBIS_ON\n" : "mm IBIS_OFF\n");
+    pos += fmt_str(g_chunk_buf + pos,
         "tscale,0.000001\n"
         "gscale,0.000100\n"
         "ascale,0.00006104\n"
@@ -651,11 +924,19 @@ static int save_recording_to_sd(const struct gyro_sample *samples, uint32_t coun
         if (g_tntfs_fsync) (void)g_tntfs_fsync(fp);
         g_tntfs_fclose(fp);
     }
+
+    if (!err)
+        save_gyroflow_preset_locked(eff_ch, fs_type, stem, meta);
+
     g_fsys_unlock_dev(mutex_id);
 
     if (!err) {
         a7r3_log_str("GYRO_SAVED_OK ");
         a7r3_log_str(fpath);
+        a7r3_log_str(" LENS=");
+        a7r3_log_str(meta->lens_name);
+        a7r3_log_hex(" FL10=", meta->fl10);
+        a7r3_log_hex(" APSC=", meta->is_apsc);
         a7r3_log_hex(" SAMPLES=", count);
     } else {
         a7r3_log_hex("GYRO_WRITE_ERR=", (unsigned long)(-err));
@@ -705,11 +986,17 @@ static void *gyro_rec_worker(void *arg)
     int fd;
     const volatile uint8_t *p_bnb = NULL;
     const volatile uint8_t *p_ring = NULL;
+    const volatile uint8_t *p_ctx_pg = NULL;
+    const volatile uint8_t *p_flen = NULL;
+    const volatile uint8_t *p_lens_ptr = NULL;
     const volatile uint8_t *b1;
     const volatile uint8_t *rg;
+    const volatile uint8_t *cam_ctx = NULL;
     struct gyro_sample *rec_buf = NULL;
+    struct clip_meta meta;
     size_t rec_buf_bytes = (size_t)MAX_REC_SAMPLES * sizeof(struct gyro_sample);
     uint16_t last_w;
+    uint16_t last_ring_fl = 0u;
     unsigned preroll_pos = 0u;
     unsigned preroll_fill = 0u;
     int state = STATE_IDLE;
@@ -720,8 +1007,9 @@ static void *gyro_rec_worker(void *arg)
     unsigned last_rec_poll_ms = 0u;
 
     (void)arg;
+    mem_zero(&meta, sizeof(meta));
     a7r3_log_init(LOG_PATH);
-    a7r3_log_str("GYRO_REC_ALIVE v1.1\n");
+    a7r3_log_str("GYRO_REC_ALIVE v1.2\n");
 
     fd = a7r3_open("/dev/mem", A7R3_O_RDONLY, 0);
     if (fd < 0) {
@@ -737,11 +1025,29 @@ static void *gyro_rec_worker(void *arg)
         return NULL;
     }
 
+    /* Optional metadata pages (non-fatal if unmapped) */
+    p_ctx_pg = (const volatile uint8_t *)a7r3_mmap2(NULL, 8192u, A7R3_PROT_READ, A7R3_MAP_SHARED, fd, PA_CAM_CTX_PG >> 12);
+    if (p_ctx_pg && (unsigned long)p_ctx_pg <= 0xfffff000UL)
+        cam_ctx = p_ctx_pg + OFF_CAM_CTX;
+    else
+        p_ctx_pg = NULL;
+
+    p_flen = (const volatile uint8_t *)a7r3_mmap2(NULL, 4096u, A7R3_PROT_READ, A7R3_MAP_SHARED, fd, PA_FLEN_PAGE >> 12);
+    if (!p_flen || (unsigned long)p_flen > 0xfffff000UL)
+        p_flen = NULL;
+
+    p_lens_ptr = (const volatile uint8_t *)a7r3_mmap2(NULL, 4096u, A7R3_PROT_READ, A7R3_MAP_SHARED, fd, PA_LENS_STR_PG >> 12);
+    if (!p_lens_ptr || (unsigned long)p_lens_ptr > 0xfffff000UL)
+        p_lens_ptr = NULL;
+
     rec_buf = (struct gyro_sample *)a7r3_mmap2(NULL, rec_buf_bytes,
                                                A7R3_PROT_READ | A7R3_PROT_WRITE,
                                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0u);
     if (!rec_buf || (unsigned long)rec_buf > 0xfffff000UL) {
         a7r3_log_str("GYRO_ERR_RECBUF\n");
+        if (p_lens_ptr) a7r3_munmap((void *)(uintptr_t)p_lens_ptr, 4096u);
+        if (p_flen) a7r3_munmap((void *)(uintptr_t)p_flen, 4096u);
+        if (p_ctx_pg) a7r3_munmap((void *)(uintptr_t)p_ctx_pg, 8192u);
         a7r3_munmap((void *)(uintptr_t)p_bnb, 4096u);
         a7r3_munmap((void *)(uintptr_t)p_ring, 4096u);
         a7r3_close(fd);
@@ -785,11 +1091,13 @@ static void *gyro_rec_worker(void *arg)
                 uint16_t slot = (uint16_t)((last_w + k) & 0xFu);
                 uint32_t off = 8u + (uint32_t)slot * 20u;
                 struct gyro_sample s;
-                uint16_t exe;
+                uint16_t flen_mm;
                 s.gx = rd_le16(rg, off);
                 s.gy = rd_le16(rg, off + 2u);
                 s.gz = rd_le16(rg, off + 4u);
-                exe  = (uint16_t)rd_le16(rg, off + 6u);
+                flen_mm = (uint16_t)rd_le16(rg, off + 6u);
+                if (flen_mm != 0u)
+                    last_ring_fl = flen_mm;
                 s.ax = ax;
                 s.ay = ay;
                 s.az = az;
@@ -797,15 +1105,25 @@ static void *gyro_rec_worker(void *arg)
                 if (state == STATE_RECORDING || state == STATE_POSTROLL) {
                     if (rec_count < MAX_REC_SAMPLES)
                         rec_buf[rec_count++] = s;
+                    if (state == STATE_RECORDING) {
+                        uint32_t cur_fl10 = read_live_fl10(p_flen, cam_ctx, flen_mm);
+                        if (cur_fl10 != 0u) {
+                            if (meta.fl10 == 0u || rec_count == PREROLL_SAMPLES + 30u)
+                                meta.fl10 = cur_fl10;
+                            if (meta.fl10_min == 0u || cur_fl10 < meta.fl10_min)
+                                meta.fl10_min = cur_fl10;
+                            if (cur_fl10 > meta.fl10_max)
+                                meta.fl10_max = cur_fl10;
+                        }
+                    }
                     if (state == STATE_POSTROLL && postroll_left > 0u)
                         postroll_left--;
                 }
-                /* Always keep pre-roll ring warm (so back-to-back clips also have pre-roll) */
                 g_preroll[preroll_pos] = s;
                 preroll_pos++;
                 if (preroll_pos >= PREROLL_SAMPLES) preroll_pos = 0u;
                 if (preroll_fill < PREROLL_SAMPLES) preroll_fill++;
-                if (state == STATE_IDLE && exe != 0u)
+                if (state == STATE_IDLE && flen_mm != 0u)
                     update_still_bias(s.gx, s.gy, s.gz);
             }
             last_w = cur_w;
@@ -816,9 +1134,8 @@ static void *gyro_rec_worker(void *arg)
             state = STATE_IDLE;
             a7r3_log_hex("GYRO_REC_FLUSH samples=", rec_count);
             if (rec_count > PREROLL_SAMPLES + 15u) {
-                /* Already waited ~500 ms during post-roll; give Sony 250 ms more to finalize MP4 */
                 a7r3_nanosleep_ms(250u);
-                (void)save_recording_to_sd(rec_buf, rec_count);
+                (void)save_recording_to_sd(rec_buf, rec_count, &meta);
             }
             rec_count = 0u;
             last_w = (uint16_t)rd_le16(rg, 0u) & 0xFu;
@@ -831,14 +1148,14 @@ static void *gyro_rec_worker(void *arg)
             is_rec = query_is_recording();
             if (is_rec && state != STATE_RECORDING) {
                 unsigned i, start_idx;
-                /* If user restarted recording during post-roll, save the previous clip immediately */
                 if (state == STATE_POSTROLL && rec_count > PREROLL_SAMPLES + 15u) {
                     a7r3_log_hex("GYRO_REC_FAST_FLUSH samples=", rec_count);
-                    (void)save_recording_to_sd(rec_buf, rec_count);
+                    (void)save_recording_to_sd(rec_buf, rec_count, &meta);
                 }
                 state = STATE_RECORDING;
                 postroll_left = 0u;
                 rec_count = 0u;
+                capture_clip_meta_start(cam_ctx, p_lens_ptr, p_flen, last_ring_fl, &meta);
                 start_idx = (preroll_fill == PREROLL_SAMPLES) ? preroll_pos : 0u;
                 for (i = 0; i < preroll_fill; i++) {
                     unsigned idx = start_idx + i;
@@ -847,7 +1164,6 @@ static void *gyro_rec_worker(void *arg)
                 }
                 a7r3_log_hex("GYRO_REC_START preroll=", rec_count);
             } else if (!is_rec && state == STATE_RECORDING) {
-                /* Enter 0.50 s post-roll so the final video GOP is 100% covered */
                 state = STATE_POSTROLL;
                 postroll_left = POSTROLL_SAMPLES;
                 a7r3_log_hex("GYRO_REC_POSTROLL samples=", rec_count);
@@ -858,6 +1174,9 @@ static void *gyro_rec_worker(void *arg)
     }
 
     a7r3_munmap(rec_buf, rec_buf_bytes);
+    if (p_lens_ptr) a7r3_munmap((void *)(uintptr_t)p_lens_ptr, 4096u);
+    if (p_flen) a7r3_munmap((void *)(uintptr_t)p_flen, 4096u);
+    if (p_ctx_pg) a7r3_munmap((void *)(uintptr_t)p_ctx_pg, 8192u);
     a7r3_munmap((void *)(uintptr_t)p_bnb, 4096u);
     a7r3_munmap((void *)(uintptr_t)p_ring, 4096u);
     a7r3_close(fd);

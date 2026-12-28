@@ -1,0 +1,27 @@
+# Build artifacts & compiled binaries
+build/
+*.so
+*.ko
+*.elf
+*.o
+*.bin
+*.zplook
+
+# Camera dumps, videos & local captures (NEVER commit proprietary firmware or footage)
+dumps/
+backups/
+*.MP4
+*.mp4
+*.XML
+*.gcsv
+*.GCSV
+*.gyroflow
+*.log
+
+# Python & IDE
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.env.local

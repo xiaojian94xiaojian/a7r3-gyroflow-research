@@ -6,8 +6,8 @@
 
 [![Device](https://img.shields.io/badge/Camera-Sony%20ILCE--7RM3%20(FW%203.10)-black?style=flat-square)](docs/BONOBO_GYRO_RE.md)
 [![Runtime](https://img.shields.io/badge/Mode-Pure--RAM%20%7C%20Zero%20Flash%20Write-2ea44f?style=flat-square)](#architecture--data-flow)
-[![Output](https://img.shields.io/badge/Telemetry-Gyroflow%20.GCSV%20v1.3-0969da?style=flat-square)](#gyroflow-workflow)
-[![Upstream PR](https://img.shields.io/badge/Tab7%20Menu-PR%20%2331-8957e5?style=flat-square)](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/31)
+[![Output](https://img.shields.io/badge/Telemetry-Gyroflow%20.AGYR%20v2%20%7C%20.GCSV%20v1.3-0969da?style=flat-square)](#gyroflow-workflow)
+[![Upstream PR](https://img.shields.io/badge/Tab7%20Menu-PR%20%2331%20%7C%20%2332-8957e5?style=flat-square)](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/32)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -33,11 +33,13 @@ If you prefer an in-camera menu toggle inside the native **Tab 7 Extension Menu*
 - **Verified Physical 3-Axis Gyroscope & Accelerometer**: Reads the Bonobo 5-axis IBIS **60.00 Hz 16-slot hardware ring buffer (`PA 0x0460C780`)** fed by `BNB3 +0x2A/+0x2C/+0x5C` alongside the 3-axis accelerometer (`BNB1 +0x5A/+0x5C/+0x5E`).
 - **3-Axis Optical-Flow Calibration**: Verified exact Gyroflow orientation (`orientation,yxz`) and discovered the A7R3's **3.05× Roll sensor gain difference** (`Pitch/Yaw = 0.001200 rad/s/cnt`, `Roll = 0.000394 rad/s/cnt`), normalized on-camera into a uniform Gyroflow `.GCSV` v1.3 scale (`gscale = 0.000100 rad/s/cnt`).
 - **High-Gain Fine Channel Discovery**: Documented the hidden **5.12× high-gain fine Pitch/Yaw channels** (`BNB3 +0x0C/+0x0E`, `r = 0.9804` against coarse channels).
-- **Zero-Hook Pure-RAM Auto-Logger (`a7r3_gyro_rec.c`, v1.2)**:
+- **Zero-Hook Pure-RAM Auto-Logger (`a7r3_gyro_rec.c`, v2.0)**:
   - Uses **zero `.text` / `.got` / vtable hooks** and coexists cleanly with `a7r3-ram-extension-menu`.
-  - Features **0.50 s pre-roll + 0.50 s post-roll**, dynamic Q8 stillness zero-bias tracking, and exact 60.000000 Hz Bresenham timestamps (freestanding integer-only math, zero `libgcc` helpers).
-  - Automatically reads live **lens model (`PA 0x04655C81`)**, **0.1 mm focal length (`PA 0x046117AE`)**, **Full-Frame / Super 35 crop & 4K / 1080p mode (`PA 0x045F7FF0`)**, and **IBIS ON/OFF** via read-only `/dev/mem`.
-  - Writes paired **`\GYRO\Cxxxx.GCSV`** and a zero-manual-input **`\GYRO\Cxxxx.gyroflow`** preset (exact rolling shutter readout time + analytical pinhole camera matrix) onto the SD card without modifying `PRIVATE\M4ROOT\CLIP`.
+  - Uses cache-coherent read-only **`pread64("/dev/mem")`** (eliminating Linux 3.0.27 non-cached `mmap` divergence) with **0.50 s pre-roll + 0.50 s post-roll**, dynamic Q8 stillness zero-bias tracking, and exact 60.000000 Hz Bresenham timestamps (freestanding integer-only math, zero `libgcc` helpers).
+  - Writes lossless binary **`\GYRO\Cxxxx.AGYR`** (`128 B` header + `N × 40 B` samples: per-sample `CLOCK_MONOTONIC` timestamp, live 0.1 mm dynamic zoom focal length, IBIS Hall P/Y displacement, fine gyro raw, Roll saturation & drop flags) alongside backward-compatible **`\GYRO\Cxxxx.GCSV`** and a zero-manual-input **`\GYRO\Cxxxx.gyroflow`** preset without modifying `PRIVATE\M4ROOT\CLIP`.
+- **Offline PC Post-Processing Pipeline (`agyr_parser.py` & `batch_gyroflow.py`, v2.0)**:
+  - Reconstructs full Gyroflow v4 dynamic zoom `file_metadata.lens_params` + `lens_positions` knots (verified `0.0 ms` encoder lag, 444/444 knots retained in Gyroflow v1.7.1).
+  - Detects physical IBIS activity via Hall excursion (`span > 120`) and supports Hall velocity compensation (`~27%` optical-flow residual RMS reduction on 75 mm IBIS-ON footage).
 
 ## Architecture & Data Flow
 
@@ -91,6 +93,8 @@ Verified on a stock **ILCE-7RM3 FW 3.10** (in-camera IBIS OFF) across 3 consecut
 | `C0010.MP4` | `\GYRO\C0010.GCSV` | `1,427` | Paired automatically |
 | `C0011.MP4` | `\GYRO\C0011.GCSV` | `1,083` | Paired automatically |
 | `C0012.MP4` (v1.2 @ 75mm) | `\GYRO\C0012.GCSV` + `.gyroflow` | `520` | Auto-read `75.0 mm` (`fx = 8022.28`), `24.5 ms` RS; zero-input sync `-93.03 ms` |
+| `C0015.MP4` (v2.0 28→75→28mm) | `\GYRO\C0015.AGYR` + `.GCSV` + `.gyroflow` | `1,200` | `0.0 ms` zoom lag; Gyroflow v1.7.1 retained **444/444** dynamic `LensParams` knots, 3-pt spread **3.32 ms** |
+| `C0016.MP4` (v2.0 75mm IBIS ON) | `\GYRO\C0016.AGYR` + `.GCSV` + `.gyroflow` | `809` | Physical Hall excursion `±2100`; Hall velocity compensation reduced residual RMS by **26.8% / 27.1%** |
 
 ## Repository Structure
 
@@ -106,15 +110,22 @@ a7r3-gyroflow-research/
 ├── src/
 │   ├── gyro_probe/
 │   │   ├── gyro_hz_bench.c            # 1 kHz read-only /dev/mem cadence benchmark
-│   │   └── gyro_mem_probe.c           # Auto-triggered 60 Hz 3-axis calibration capture probe
+│   │   ├── gyro_mem_probe.c           # Auto-triggered 60 Hz 3-axis calibration capture probe
+│   │   └── gyro_phase0_probe.c        # pread64 Phase-0 calibration probe (zoom sweep / rate / fine channel)
 │   └── gyro_rec/
-│       └── a7r3_gyro_rec.c            # Standalone pure-RAM auto .GCSV logger (v1.1)
+│       ├── a7r3_agyr_fmt.h            # Canonical 128 B header + 40 B sample .AGYR v2 binary schema
+│       └── a7r3_gyro_rec.c            # Standalone pure-RAM auto .AGYR + .GCSV + .gyroflow logger (v2.0)
+├── tests/
+│   └── test_agyr_parser.py            # Offline unit tests (round-trip, tail-truncation recovery, v4 export)
 └── tools/
+    ├── agyr_parser.py                 # .AGYR v2 binary parser, drop/saturation repair, Gyroflow v4 exporter
     ├── analyze_ibis_gyro.py           # Static av-cam.bin xref finder (Capstone)
+    ├── calibrate_v2_params.py         # Optical-flow zoom lag & IBIS Hall gain fitting script
     ├── probe_gyro_live.py             # Build / arm / fetch live /dev/mem probe
+    ├── run_phase0_cal.py              # Phase-0 hardware calibration experiment runner
     ├── deploy_gyro_rec.py             # Build / pure-RAM inject / status / stop standalone logger
     ├── read_sd_exfat_ro.py            # Strictly read-only exFAT reader over USB Service Terminal
-    ├── batch_gyroflow.py              # One-click SD card pairing & batch Gyroflow CLI auto-sync/render
+    ├── batch_gyroflow.py              # One-click SD card pairing, .AGYR v2 patching & batch Gyroflow CLI sync
     └── verify_gyro_optical_flow.py    # Pure ffmpeg + numpy 2D FFT optical-flow verifier
 ```
 

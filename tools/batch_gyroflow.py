@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Batch-pair and auto-sync Sony A7R3 MP4 clips with pure-RAM /GYRO/Cxxxx.GCSV + .gyroflow presets.
+"""Batch-pair and auto-sync Sony A7R3 MP4 clips with v2.0 .AGYR or v1.2 .GCSV + .gyroflow presets.
 
-Usage:
-  # List all paired clips on an SD card (or copied project folder)
-  python tools/batch_gyroflow.py F:\\
-
-  # Auto-sync every paired clip and export ready-to-open .gyroflow projects
-  python tools/batch_gyroflow.py F:\\ --sync --out D:\\a7r3_work --gyroflow /path/to/Gyroflow
-
-  # Batch auto-sync AND render stabilized MP4s
-  python tools/batch_gyroflow.py F:\\ --render --out D:\\a7r3_work --gyroflow /path/to/Gyroflow
+When a lossless .AGYR file is present alongside a clip, this script runs the v2.0 offline
+precision pipeline (agyr_parser.py):
+  - Truncation recovery, widx/timestamp gap check, Roll saturation interpolation
+  - Dynamic per-frame focal length injection into Gyroflow v4 JSON (file_metadata.lens_params)
+  - Optional IBIS Hall sensor displacement export (camera_stab_data)
+  - Compatible 60 Hz .GCSV sidecar export (orientation,yxz, 0.000100 rad/s/cnt)
+Then invokes Gyroflow CLI for automatic optical-flow sync and/or rendering.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agyr_parser as ap_mod  # noqa: E402
 
 
 def find_gyroflow_exe(explicit: str | None) -> str | None:
@@ -27,12 +29,11 @@ def find_gyroflow_exe(explicit: str | None) -> str | None:
     env_p = os.environ.get("GYROFLOW_EXE")
     if env_p and Path(env_p).is_file():
         return env_p
-    found = shutil.which("gyroflow") or shutil.which("Gyroflow")
-    return found
+    return shutil.which("gyroflow") or shutil.which("Gyroflow")
 
 
-def discover_pairs(root: Path) -> list[tuple[Path, Path, Path | None]]:
-    """Find matching (MP4, GCSV, optional .gyroflow preset) triples under an SD root or flat folder."""
+def discover_pairs(root: Path) -> list[tuple[Path, Path | None, Path | None, Path | None]]:
+    """Find matching (MP4, AGYR, GCSV, preset) tuples under an SD root or flat folder."""
     clip_dirs = [root / "PRIVATE" / "M4ROOT" / "CLIP", root]
     gyro_dirs = [root / "GYRO", root]
 
@@ -43,6 +44,7 @@ def discover_pairs(root: Path) -> list[tuple[Path, Path, Path | None]]:
                 if p.is_file() and p.suffix.lower() == ".mp4":
                     mp4s.setdefault(p.stem.upper(), p)
 
+    agyrs: dict[str, Path] = {}
     gcsvs: dict[str, Path] = {}
     presets: dict[str, Path] = {}
     for d in gyro_dirs:
@@ -51,15 +53,17 @@ def discover_pairs(root: Path) -> list[tuple[Path, Path, Path | None]]:
                 if not p.is_file():
                     continue
                 suf = p.suffix.lower()
-                if suf == ".gcsv":
+                if suf == ".agyr":
+                    agyrs.setdefault(p.stem.upper(), p)
+                elif suf == ".gcsv":
                     gcsvs.setdefault(p.stem.upper(), p)
                 elif suf == ".gyroflow":
                     presets.setdefault(p.stem.upper(), p)
 
-    pairs: list[tuple[Path, Path, Path | None]] = []
+    pairs: list[tuple[Path, Path | None, Path | None, Path | None]] = []
     for stem in sorted(mp4s):
-        if stem in gcsvs:
-            pairs.append((mp4s[stem], gcsvs[stem], presets.get(stem)))
+        if stem in agyrs or stem in gcsvs:
+            pairs.append((mp4s[stem], agyrs.get(stem), gcsvs.get(stem), presets.get(stem)))
     return pairs
 
 
@@ -89,10 +93,14 @@ def read_gcsv_summary(gcsv: Path) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pair and batch-sync Sony A7R3 MP4 + GCSV + .gyroflow presets.")
-    ap.add_argument("source", type=Path, help="SD card root (e.g. F:\\) or flat folder containing MP4 + GCSV")
-    ap.add_argument("--out", type=Path, default=None, help="Output folder for copied/synced projects or renders")
+    ap = argparse.ArgumentParser(description="Pair and batch-sync Sony A7R3 MP4 + .AGYR/.GCSV + .gyroflow presets.")
+    ap.add_argument("source", type=Path, help="SD card root (e.g. F:\\) or flat folder containing MP4 + AGYR/GCSV")
+    ap.add_argument("--out", type=Path, default=None, help="Output folder for v2.0 projects / synced renders")
     ap.add_argument("--gyroflow", default=None, help="Path to Gyroflow executable (or set GYROFLOW_EXE)")
+    ap.add_argument("--focal-lag", type=int, default=0, help="Zoom encoder lag shift in 60 Hz samples")
+    ap.add_argument("--ibis-kx", type=float, default=0.0, help="Calibrated IBIS Hall Yaw->X gain")
+    ap.add_argument("--ibis-ky", type=float, default=0.0, help="Calibrated IBIS Hall Pitch->Y gain")
+    ap.add_argument("--export-agyr", action="store_true", help="Convert .AGYR to v4 .gyroflow + .GCSV without running Gyroflow CLI")
     ap.add_argument("--sync", action="store_true", help="Run Gyroflow CLI auto-sync and export .gyroflow project")
     ap.add_argument("--render", action="store_true", help="Run Gyroflow CLI auto-sync and render stabilized MP4")
     ap.add_argument("--overwrite", action="store_true", help="Overwrite existing output files")
@@ -100,30 +108,61 @@ def main() -> int:
 
     pairs = discover_pairs(args.source.resolve())
     if not pairs:
-        print(f"[!] No paired MP4 + GCSV files found under: {args.source}")
+        print(f"[!] No paired MP4 + AGYR/GCSV files found under: {args.source}")
         return 1
 
     print(f"[+] Found {len(pairs)} paired clip(s) under {args.source}:")
-    for mp4, gcsv, preset in pairs:
-        info = read_gcsv_summary(gcsv)
-        p_tag = preset.name if preset else "no-preset"
-        print(f"  - {mp4.name}  +  {gcsv.name}  ({p_tag})  {info}")
+    for mp4, agyr, gcsv, preset in pairs:
+        if agyr:
+            res = ap_mod.parse_agyr(agyr)
+            fls = [s.flen_01mm / 10.0 for s in res.samples if s.flen_01mm > 0]
+            fl_desc = f"{min(fls):.1f}-{max(fls):.1f}mm" if fls else "manual"
+            info = (
+                f"AGYR v{res.header.version} ({len(res.samples)} smp, {res.header.lens_model}, "
+                f"{fl_desc}, drops={res.dropped_slot_events}, roll_sat={res.roll_sat_count})"
+            )
+        else:
+            info = read_gcsv_summary(gcsv) if gcsv else ""
+        tags = "+".join(x.name for x in (agyr, gcsv, preset) if x)
+        print(f"  - {mp4.name}  +  [{tags}]  {info}")
 
-    if not args.sync and not args.render:
+    if not (args.export_agyr or args.sync or args.render):
         return 0
 
-    gf_exe = find_gyroflow_exe(args.gyroflow)
-    if not gf_exe:
+    out_dir = (args.out or (args.source / "GYRO_V2_OUT")).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    gf_exe = find_gyroflow_exe(args.gyroflow) if (args.sync or args.render) else None
+    if (args.sync or args.render) and not gf_exe:
         print("[!] Gyroflow executable not found. Pass --gyroflow /path/to/Gyroflow or set GYROFLOW_EXE.", file=sys.stderr)
         return 2
 
-    out_dir = (args.out or (args.source / "GYRO_SYNCED")).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    for mp4, agyr, gcsv, preset in pairs:
+        eff_gcsv = gcsv
+        eff_preset = preset
+        if agyr is not None:
+            res = ap_mod.parse_agyr(agyr)
+            eff_gcsv = ap_mod.export_compat_gcsv(res, out_dir / f"{mp4.stem}.GCSV")
+            proj = ap_mod.build_gyroflow_v4_project(
+                res,
+                video_path=str(mp4),
+                gcsv_path=str(eff_gcsv),
+                focal_lag_samples=args.focal_lag,
+                ibis_kx=args.ibis_kx,
+                ibis_ky=args.ibis_ky,
+            )
+            eff_preset = out_dir / f"{mp4.stem}_v2_preset.gyroflow"
+            eff_preset.write_text(json.dumps(proj, indent=2), encoding="utf-8")
+            knots = len(proj["gyro_source"]["file_metadata"]["lens_params"])
+            print(f"[+] Built v2.0 project for {mp4.name}: {eff_preset.name} ({knots} dynamic zoom knots)")
 
-    for mp4, gcsv, preset in pairs:
-        cmd = [gf_exe, str(mp4), "-g", str(gcsv)]
-        if preset:
-            cmd += ["--preset", str(preset)]
+        if not (args.sync or args.render):
+            continue
+
+        assert gf_exe is not None and eff_gcsv is not None
+        cmd = [gf_exe, str(mp4), "-g", str(eff_gcsv)]
+        if eff_preset:
+            cmd += ["--preset", str(eff_preset)]
         if args.overwrite:
             cmd.append("-f")
         if args.sync and not args.render:
@@ -133,16 +172,27 @@ def main() -> int:
             cmd += ["-p", f"{{'output_path':'{out_mp4}'}}"]
 
         print(f"\n[*] Running Gyroflow for {mp4.name} ...")
-        res = subprocess.run(cmd)
-        if res.returncode != 0:
-            print(f"[!] Gyroflow exited with {res.returncode} for {mp4.name}", file=sys.stderr)
-            return res.returncode
+        res_run = subprocess.run(cmd)
+        if res_run.returncode != 0:
+            print(f"[!] Gyroflow exited with {res_run.returncode} for {mp4.name}", file=sys.stderr)
+            return res_run.returncode
 
         if args.sync and not args.render:
             exported = mp4.with_suffix(".gyroflow")
-            if exported.is_file() and exported.parent.resolve() != out_dir:
-                shutil.move(str(exported), str(out_dir / exported.name))
-                print(f"[+] Saved synced project: {out_dir / exported.name}")
+            if exported.is_file():
+                final_path = out_dir / exported.name
+                if exported.parent.resolve() != out_dir:
+                    shutil.move(str(exported), str(final_path))
+                if agyr is not None:
+                    synced_doc = json.loads(final_path.read_text(encoding="utf-8"))
+                    ap_mod.inject_v2_metadata_into_synced_project(
+                        synced_doc, res, focal_lag_samples=args.focal_lag
+                    )
+                    final_path.write_text(json.dumps(synced_doc, indent=2), encoding="utf-8")
+                    lp_n = len(synced_doc["gyro_source"]["file_metadata"]["lens_params"])
+                    print(f"[+] Saved synced v2.0 project: {final_path} (injected {lp_n} dynamic LensParams knots + readout)")
+                else:
+                    print(f"[+] Saved synced project: {final_path}")
 
     print("\n[+] Batch complete.")
     return 0

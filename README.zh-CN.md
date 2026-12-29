@@ -6,8 +6,8 @@
 
 [![适用机型](https://img.shields.io/badge/适用机型-Sony%20ILCE--7RM3%20(FW%203.10)-black?style=flat-square)](docs/BONOBO_GYRO_RE.zh-CN.md)
 [![运行模式](https://img.shields.io/badge/运行模式-纯内存%20%7C%20零%20Flash%20写入-2ea44f?style=flat-square)](#工作原理与数据流)
-[![输出格式](https://img.shields.io/badge/输出格式-Gyroflow%20.GCSV%20v1.3-0969da?style=flat-square)](#gyroflow-导入与拍摄建议)
-[![上游集成](https://img.shields.io/badge/Tab7%20拓展菜单-PR%20%2331-8957e5?style=flat-square)](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/31)
+[![输出格式](https://img.shields.io/badge/输出格式-Gyroflow%20.AGYR%20v2%20%7C%20.GCSV%20v1.3-0969da?style=flat-square)](#gyroflow-导入与拍摄建议)
+[![上游集成](https://img.shields.io/badge/Tab7%20拓展菜单-PR%20%2331%20%7C%20%2332-8957e5?style=flat-square)](https://github.com/Kevin2651486613/a7r3-ram-extension-menu/pull/32)
 [![开源协议](https://img.shields.io/badge/开源协议-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [English](README.md) | **简体中文**
@@ -33,11 +33,13 @@
 - **定位 A7R3 物理三轴陀螺仪与加速度计**：发现 Bonobo 五轴防抖系统实时维护的 **60.00 Hz 16 槽硬件环形缓冲区（`PA 0x0460C780`）**，同步汇聚 `BNB3 +0x2A/+0x2C/+0x5C` 三轴陀螺仪与 `BNB1 +0x5A/+0x5C/+0x5E` 三轴加速度计。
 - **Gyroflow 光流三轴闭环标定**：验证精确轴向配置为 `orientation,yxz`，并首次发现 A7R3 横滚轴（Roll）存在 **3.05 倍高增益差异**（俯仰/偏航为 `0.001200 rad/s/cnt`，横滚为 `0.000394 rad/s/cnt`）；机内实时归一化输出标准 `.GCSV` v1.3（统一 `gscale = 0.000100 rad/s/cnt`）。
 - **发现 5.12 倍高精俯仰/偏航副通道**：定位并实测验证了 `BNB3 +0x0C/+0x0E` 高灵敏度细调通道（与主通道线性相关系数达 `r = 0.9804`）。
-- **零 Hook 纯内存自动记录器（`a7r3_gyro_rec.c`，v1.2）**：
+- **零 Hook 纯内存自动记录器（`a7r3_gyro_rec.c`，v2.0）**：
   - **不修改任何 `.text` / `.got` / 虚表**，可与 `a7r3-ram-extension-menu` 完美共存。
-  - 内置 **0.50 秒预滚（Pre-roll）+ 0.50 秒尾部缓停（Post-roll）**、Q8 定点动态静止零偏追踪，以及零浮点、零 `libgcc` 依赖的 60.000000 Hz Bresenham 精确时间戳。
-  - 经只读 `/dev/mem` 自动采集实时**镜头型号（`PA 0x04655C81`）**、**0.1 mm 精度焦距（`PA 0x046117AE`）**、**全画幅/Super 35 与 4K/1080p 模式（`PA 0x045F7FF0`）**及**机身防抖开关状态**。
-  - 停录时自动写入配对的 **`\GYRO\Cxxxx.GCSV`** 与零手填 **`\GYRO\Cxxxx.gyroflow`** 预设（含精准果冻读出时间与解析针孔内参矩阵），不改动原生 `PRIVATE\M4ROOT\CLIP` 目录结构。
+  - 采用缓存一致的只读 **`pread64("/dev/mem")`** 采样（彻底消除 Linux 3.0.27 非缓存映射分叉），内置 **0.50 秒预滚 + 0.50 秒缓停**、Q8 定点动态静止零偏追踪，以及零浮点、零 `libgcc` 依赖的 60.000000 Hz Bresenham 精确时间戳。
+  - 停录时同步写入无损二进制 **`\GYRO\Cxxxx.AGYR`**（`128 B` 文件头 + `N × 40 B` 样本：逐帧单调时间戳、实时 0.1 mm 动态变焦焦距、IBIS 霍尔 P/Y 位移、细通道原值、Roll 饱和与丢槽标记），并保持 **`\GYRO\Cxxxx.GCSV`** 与 **`\GYRO\Cxxxx.gyroflow`** 向后兼容，不改动 `PRIVATE\M4ROOT\CLIP`。
+- **PC 端离线精算管线（`agyr_parser.py` 与 `batch_gyroflow.py`，v2.0）**：
+  - 自动重建完整 Gyroflow v4 动态变焦 `file_metadata.lens_params` 与 `lens_positions` 关键帧（实测变焦编码器滞后 `0.0 ms`，Gyroflow v1.7.1 往返保留 444/444 节点）。
+  - 通过物理霍尔行程（`span > 120`）自动识别防抖开启状态，并支持霍尔速度残差补偿（75 mm 防抖开启实拍光流残差 RMS 降低约 27%）。
 
 ## 工作原理与数据流
 
@@ -91,6 +93,8 @@ RTOS 虚拟地址到 Linux `/dev/mem` 物理地址的换算关系为 `PA = VA - 
 | `C0010.MP4` | `\GYRO\C0010.GCSV` | `1,427` | 自动配对保存成功 |
 | `C0011.MP4` | `\GYRO\C0011.GCSV` | `1,083` | 自动配对保存成功 |
 | `C0012.MP4`（v1.2 @ 75mm） | `\GYRO\C0012.GCSV` + `.gyroflow` | `520` | 自动读出 `75.0 mm`（`fx = 8022.28`）、`24.5 ms` 果冻时间；零手填同步 `-93.03 ms` |
+| `C0015.MP4`（v2.0 28→75→28mm 变焦） | `\GYRO\C0015.AGYR` + `.GCSV` + `.gyroflow` | `1,200` | 变焦滞后 `0.0 ms`；Gyroflow v1.7.1 往返保留 **444/444** 动态焦距节点，3 点离散度收窄至 **3.32 ms** |
+| `C0016.MP4`（v2.0 75mm 防抖开） | `\GYRO\C0016.AGYR` + `.GCSV` + `.gyroflow` | `809` | 霍尔行程 `±2100`；霍尔速度补偿后光流残差 RMS 降低 **26.8% / 27.1%** |
 
 ## 目录结构
 
@@ -106,15 +110,22 @@ a7r3-gyroflow-research/
 ├── src/
 │   ├── gyro_probe/
 │   │   ├── gyro_hz_bench.c            # 1 kHz 只读 /dev/mem 刷新率基准测试
-│   │   └── gyro_mem_probe.c           # 自动触发 60 Hz 三轴标定采集探针
+│   │   ├── gyro_mem_probe.c           # 自动触发 60 Hz 三轴标定采集探针
+│   │   └── gyro_phase0_probe.c        # pread64 阶段 0 标定探针（变焦扫频 / 速率 / 细通道）
 │   └── gyro_rec/
-│       └── a7r3_gyro_rec.c            # 独立纯内存自动 .GCSV 记录器（v1.1）
+│       ├── a7r3_agyr_fmt.h            # 128 B 文件头 + 40 B 样本 .AGYR v2 无损二进制协议定义
+│       └── a7r3_gyro_rec.c            # 独立纯内存自动 .AGYR + .GCSV + .gyroflow 记录器（v2.0）
+├── tests/
+│   └── test_agyr_parser.py            # 离线单元测试（往返读写、任意截断恢复、Gyroflow v4 导出）
 └── tools/
+    ├── agyr_parser.py                 # .AGYR v2 解析、丢槽/饱和修复与 Gyroflow v4 动态变焦导出
     ├── analyze_ibis_gyro.py           # av-cam.bin 静态交叉引用分析脚本（Capstone）
+    ├── calibrate_v2_params.py         # 光流变焦滞后与 IBIS 霍尔补偿系数拟合脚本
     ├── probe_gyro_live.py             # 实机探针编译 / 触发 / 拉取工具
+    ├── run_phase0_cal.py              # 阶段 0 实机标定实验执行脚本
     ├── deploy_gyro_rec.py             # 独立记录器编译 / 纯内存注入 / 状态查看 / 停止工具
     ├── read_sd_exfat_ro.py            # 基于 USB 工程终端的严格只读 exFAT 读取器
-    ├── batch_gyroflow.py              # SD 卡一键配对与 Gyroflow CLI 批量自动同步/渲染脚本
+    ├── batch_gyroflow.py              # SD 卡一键配对、.AGYR v2 注入与 Gyroflow CLI 批量同步脚本
     └── verify_gyro_optical_flow.py    # 纯 ffmpeg + numpy 二维 FFT 光流标定验证脚本
 ```
 

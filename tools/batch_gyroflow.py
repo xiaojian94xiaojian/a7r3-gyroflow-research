@@ -29,7 +29,15 @@ def find_gyroflow_exe(explicit: str | None) -> str | None:
     env_p = os.environ.get("GYROFLOW_EXE")
     if env_p and Path(env_p).is_file():
         return env_p
-    return shutil.which("gyroflow") or shutil.which("Gyroflow")
+    for cand in (
+        shutil.which("gyroflow"),
+        shutil.which("Gyroflow"),
+        r"E:\cs\tools\Gyroflow\Gyroflow.exe",
+        r"C:\Program Files\Gyroflow\Gyroflow.exe",
+    ):
+        if cand and Path(cand).is_file():
+            return str(cand)
+    return None
 
 
 def discover_pairs(root: Path) -> list[tuple[Path, Path | None, Path | None, Path | None]]:
@@ -98,8 +106,14 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=None, help="Output folder for v2.0 projects / synced renders")
     ap.add_argument("--gyroflow", default=None, help="Path to Gyroflow executable (or set GYROFLOW_EXE)")
     ap.add_argument("--focal-lag", type=int, default=0, help="Zoom encoder lag shift in 60 Hz samples")
-    ap.add_argument("--ibis-kx", type=float, default=0.0, help="Calibrated IBIS Hall Yaw->X gain")
-    ap.add_argument("--ibis-ky", type=float, default=0.0, help="Calibrated IBIS Hall Pitch->Y gain")
+    ap.add_argument("--auto-hall", dest="auto_hall", action="store_true", default=True,
+                    help="Automatically apply calibrated IBIS Hall velocity compensation when IBIS is active (default: on)")
+    ap.add_argument("--no-auto-hall", dest="auto_hall", action="store_false",
+                    help="Disable automatic IBIS Hall velocity compensation")
+    ap.add_argument("--ibis-kx", type=float, default=ap_mod.A7R3_IBIS_YAW_MM_PER_LSB,
+                    help="Calibrated IBIS Hall Yaw shift (mm/LSB, default A7R3=-2.25e-4)")
+    ap.add_argument("--ibis-ky", type=float, default=ap_mod.A7R3_IBIS_PITCH_MM_PER_LSB,
+                    help="Calibrated IBIS Hall Pitch shift (mm/LSB, default A7R3=-2.00e-4)")
     ap.add_argument("--export-agyr", action="store_true", help="Convert .AGYR to v4 .gyroflow + .GCSV without running Gyroflow CLI")
     ap.add_argument("--sync", action="store_true", help="Run Gyroflow CLI auto-sync and export .gyroflow project")
     ap.add_argument("--render", action="store_true", help="Run Gyroflow CLI auto-sync and render stabilized MP4")
@@ -142,19 +156,27 @@ def main() -> int:
         eff_preset = preset
         if agyr is not None:
             res = ap_mod.parse_agyr(agyr)
-            eff_gcsv = ap_mod.export_compat_gcsv(res, out_dir / f"{mp4.stem}.GCSV")
+            use_hall = bool(args.auto_hall and res.header.ibis_movie)
+            eff_gcsv = ap_mod.export_compat_gcsv(
+                res,
+                out_dir / f"{mp4.stem}.GCSV",
+                enable_ibis_hall_comp=use_hall,
+                ibis_pitch_mm_per_lsb=args.ibis_ky,
+                ibis_yaw_mm_per_lsb=args.ibis_kx,
+            )
             proj = ap_mod.build_gyroflow_v4_project(
                 res,
                 video_path=str(mp4),
                 gcsv_path=str(eff_gcsv),
                 focal_lag_samples=args.focal_lag,
-                ibis_kx=args.ibis_kx,
-                ibis_ky=args.ibis_ky,
+                ibis_kx=args.ibis_kx if use_hall else 0.0,
+                ibis_ky=args.ibis_ky if use_hall else 0.0,
             )
             eff_preset = out_dir / f"{mp4.stem}_v2_preset.gyroflow"
             eff_preset.write_text(json.dumps(proj, indent=2), encoding="utf-8")
             knots = len(proj["gyro_source"]["file_metadata"]["lens_params"])
-            print(f"[+] Built v2.0 project for {mp4.name}: {eff_preset.name} ({knots} dynamic zoom knots)")
+            hall_tag = " + IBIS Hall comp" if use_hall else ""
+            print(f"[+] Built v2.0 project for {mp4.name}: {eff_preset.name} ({knots} dynamic zoom knots{hall_tag})")
 
         if not (args.sync or args.render):
             continue

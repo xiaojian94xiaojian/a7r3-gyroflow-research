@@ -48,6 +48,9 @@ GYRO_RAD_PER_LSB_XY = 0.001200
 GYRO_RAD_PER_LSB_Z = 0.000394
 GYRO_FINE_GAIN_X = 5.4712
 GYRO_FINE_GAIN_Y = 5.3900
+# Calibrated A7R3 IBIS physical Hall shift (mm per Hall LSB; negative because IBIS opposes body rotation)
+A7R3_IBIS_PITCH_MM_PER_LSB = -2.00e-4
+A7R3_IBIS_YAW_MM_PER_LSB = -2.25e-4
 ACCEL_G_PER_LSB = 0.00006104
 DEFAULT_BIAS_X = -25.98
 DEFAULT_BIAS_Y = 29.09
@@ -568,6 +571,9 @@ def export_compat_gcsv(
     enable_fine_fusion: bool = False,
     fine_lo_rad: float = 0.012,
     fine_hi_rad: float = 0.022,
+    enable_ibis_hall_comp: bool = False,
+    ibis_pitch_mm_per_lsb: float = A7R3_IBIS_PITCH_MM_PER_LSB,
+    ibis_yaw_mm_per_lsb: float = A7R3_IBIS_YAW_MM_PER_LSB,
 ) -> Path:
     """Export backwards-compatible 60 Hz Gyroflow GCSV (exact A7R3 yxz orientation & 0.000100 rad/s/cnt)."""
     hdr = res.header
@@ -576,11 +582,26 @@ def export_compat_gcsv(
     gy_rad: list[float] = []
     gz_rad: list[float] = []
     sat_flags: list[bool] = []
+    n_smp = len(res.samples)
+    nom_rate = hdr.sample_rate_hz if hdr.sample_rate_hz > 1.0 else 60.0
+    use_hall = enable_ibis_hall_comp and bool(hdr.ibis_movie) and n_smp >= 3
+    fl_default = float(hdr.manual_flen_mm) if hdr.manual_flen_mm >= 8 else 50.0
 
-    for s in res.samples:
+    for idx, s in enumerate(res.samples):
         wx = (s.gx_c - bx) * GYRO_RAD_PER_LSB_XY
         wy = (s.gy_c - by) * GYRO_RAD_PER_LSB_XY
         wz = (s.gz - bz) * GYRO_RAD_PER_LSB_Z
+
+        if use_hall:
+            # Central-difference Hall velocity (LSB/s) -> equivalent optical angular rate (rad/s)
+            i0 = max(0, idx - 1)
+            i1 = min(n_smp - 1, idx + 1)
+            dt_s = max((i1 - i0) / nom_rate, 1.0 / nom_rate)
+            dhp_dt = (res.samples[i1].hall_p - res.samples[i0].hall_p) / dt_s
+            dhy_dt = (res.samples[i1].hall_y - res.samples[i0].hall_y) / dt_s
+            fl_mm = (s.flen_01mm / 10.0) if s.flen_01mm >= 50 else fl_default
+            wx += (ibis_pitch_mm_per_lsb / fl_mm) * dhp_dt
+            wy += (ibis_yaw_mm_per_lsb / fl_mm) * dhy_dt
 
         if enable_fine_fusion:
             wx_f = (s.gx_f / GYRO_FINE_GAIN_X) * GYRO_RAD_PER_LSB_XY
